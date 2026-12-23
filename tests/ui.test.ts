@@ -2,9 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { computeAstronomy, getEclipticLongitudeDeg } from '../src/engine/astronomy';
 import { createStore } from '../src/engine/store';
 import { mountCityPanel } from '../src/ui/cityPanel';
+import { mountCitySearch } from '../src/ui/citySearch';
 import { mountControls } from '../src/ui/controls';
 import { mountMinimap } from '../src/ui/minimap';
 import { mountScrubber } from '../src/ui/scrubber';
+import { mountTimeControl } from '../src/ui/timeControl';
 import { mountWhyDrawer } from '../src/ui/whyDrawer';
 
 function mockRect(el: Element, left: number, top: number, width: number, height: number): void {
@@ -146,8 +148,12 @@ describe('UI controls and accessibility', () => {
     drawer.update(store.getState(), computeAstronomy(354.44, 23.5));
     expect(trigger.getAttribute('aria-expanded')).toBe('true');
     expect(container.textContent).toContain('User goal');
-    expect(container.textContent).toContain('V1 scope trade-offs');
+    expect(container.textContent).toContain('V2 scope trade-offs');
     expect(container.textContent).toContain('Performance budget');
+    expect(container.textContent).toContain('NASA Visible Earth Blue Marble');
+    expect(container.textContent).toContain('NASA Earth Observatory Black Marble');
+    expect(container.textContent).toContain('215 KB');
+    expect(container.textContent).toContain('320 KB');
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     drawer.update(store.getState(), computeAstronomy(354.44, 23.5));
@@ -323,7 +329,9 @@ describe('UI controls and accessibility', () => {
 
   it('cleans up DOM and window listeners on dispose()', () => {
     const scrubberEl = document.createElement('div');
+    const timeEl = document.createElement('div');
     const minimapEl = document.createElement('div');
+    const searchEl = document.createElement('div');
     const cityEl = document.createElement('div');
     const topBar = document.createElement('div');
     const stageHud = document.createElement('div');
@@ -337,21 +345,32 @@ describe('UI controls and accessibility', () => {
     const onFocus = vi.fn();
 
     const scrubber = mountScrubber(scrubberEl, store);
+    const timeControl = mountTimeControl(timeEl, store);
     const minimap = mountMinimap(minimapEl, store);
+    const citySearch = mountCitySearch(searchEl, store);
     const cityPanel = mountCityPanel(cityEl, store, onFocus);
     const controls = mountControls({ topBar, stageHud, legend, liveRegion }, store);
     const drawer = mountWhyDrawer(drawerEl, trigger, store);
 
+    const astro = computeAstronomy(10, 23.5);
+    citySearch.update(store.getState(), astro);
+    cityPanel.update(store.getState(), astro);
+    timeControl.update(store.getState(), astro);
+    drawer.update(store.getState(), astro);
+
     const slider = scrubberEl.querySelector<HTMLElement>('[role="slider"]')!;
+    const utcSlider = timeEl.querySelector<HTMLElement>('[role="slider"]')!;
     const svg = minimapEl.querySelector<SVGSVGElement>('svg')!;
     const cityBtn = cityEl.querySelector<HTMLButtonElement>('[data-city-card="london"]')!;
     const tiltBtn = topBar.querySelector<HTMLButtonElement>('[data-tilt="45"]')!;
+    const styleBtn = topBar.querySelector<HTMLButtonElement>('[data-globe-style="stylized"]')!;
+    const searchInput = searchEl.querySelector<HTMLInputElement>('[role="combobox"]')!;
     mockRect(svg, 0, 0, 176, 164);
 
-    drawer.update(store.getState(), computeAstronomy(10, 23.5));
-
     scrubber.dispose();
+    timeControl.dispose();
     minimap.dispose();
+    citySearch.dispose();
     cityPanel.dispose();
     controls.dispose();
     drawer.dispose();
@@ -359,14 +378,24 @@ describe('UI controls and accessibility', () => {
     slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
     expect(store.getState().dayOfYear).toBe(10);
 
+    utcSlider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    expect(store.getState().utcHours).toBe(2);
+
     svg.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: 130, clientY: 82, button: 0 }));
     expect(store.getState().dayOfYear).toBe(10);
+
+    searchInput.value = 'tok';
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(searchInput.getAttribute('aria-expanded')).toBe('false');
 
     cityBtn.click();
     expect(onFocus).not.toHaveBeenCalled();
 
     tiltBtn.click();
     expect(store.getState().tiltDeg).toBe(23.5);
+
+    styleBtn.click();
+    expect(store.getState().globeStyle).toBe('satellite');
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     expect(store.getState().whyOpen).toBe(true);
@@ -376,5 +405,264 @@ describe('UI controls and accessibility', () => {
 
     trigger.remove();
     drawerEl.remove();
+  });
+
+  it('supports offline city search combobox pinning up to 4 cities, cap message, and reset', () => {
+    const el = document.createElement('div');
+    document.body.append(el);
+    const store = createStore();
+    const search = mountCitySearch(el, store);
+    search.update(store.getState(), computeAstronomy(354.44, 23.5, 2));
+
+    const input = el.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    const listbox = el.querySelector<HTMLElement>('[role="listbox"]')!;
+    const resetBtn = el.querySelector<HTMLButtonElement>('[data-city-reset]')!;
+
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+    expect(input.getAttribute('aria-autocomplete')).toBe('list');
+    expect(input.getAttribute('aria-controls')).toBe(listbox.id);
+    expect(el.textContent).toContain('3 / 4 cities');
+    expect(resetBtn.hidden).toBe(true);
+
+    // Search "tok" -> Tokyo appears; ArrowDown + Enter pins Tokyo (4/4)
+    input.value = 'tok';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(input.getAttribute('aria-expanded')).toBe('true');
+    expect(listbox.textContent).toContain('Tokyo');
+
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    const activeId = input.getAttribute('aria-activedescendant');
+    expect(activeId).toBeTruthy();
+    const activeEl = el.querySelector<HTMLElement>(`#${activeId}`);
+    expect(activeEl?.getAttribute('data-city-option')).toBe('tokyo');
+
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    search.update(store.getState(), computeAstronomy(354.44, 23.5, 2));
+
+    expect(store.getState().pinnedCityIds).toEqual(['melbourne', 'london', 'jakarta', 'tokyo']);
+    expect(el.textContent).toContain('4 / 4 cities');
+    expect(resetBtn.hidden).toBe(false);
+    expect(input.value).toBe('');
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+    expect(el.textContent).toContain('4 of 4 pinned; remove one to add another');
+
+    // Already-pinned result shows Pinned badge and is non-clickable
+    input.value = 'melb';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const melbOption = el.querySelector<HTMLElement>('[data-city-option="melbourne"]')!;
+    expect(melbOption.textContent).toContain('Pinned');
+    expect(melbOption.getAttribute('aria-disabled')).toBe('true');
+    melbOption.click();
+    expect(store.getState().pinnedCityIds.length).toBe(4);
+
+    // Trying to add a 5th city shows cap message and keeps length 4
+    input.value = 'paris';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    search.update(store.getState(), computeAstronomy(354.44, 23.5, 2));
+    expect(store.getState().pinnedCityIds.length).toBe(4);
+    expect(store.getState().pinnedCityIds).not.toContain('paris');
+    expect(el.textContent).toContain('4 of 4 pinned; remove one to add another');
+
+    // Escape closes listbox
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+
+    // Outside click closes listbox
+    input.value = 'syd';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(input.getAttribute('aria-expanded')).toBe('true');
+    document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+
+    // Clicking Reset restores Melbourne/London/Jakarta, clears query, closes listbox, and returns focus to search input
+    input.value = 'paris';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(input.getAttribute('aria-expanded')).toBe('true');
+    expect(listbox.hidden).toBe(false);
+    resetBtn.focus();
+    resetBtn.click();
+    search.update(store.getState(), computeAstronomy(354.44, 23.5, 2));
+    expect(store.getState().pinnedCityIds).toEqual(['melbourne', 'london', 'jakarta']);
+    expect(input.value).toBe('');
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+    expect(listbox.hidden).toBe(true);
+    expect(el.textContent).toContain('3 / 4 cities');
+    expect(resetBtn.hidden).toBe(true);
+    expect(document.activeElement).toBe(input);
+
+    search.dispose();
+    expect(el.children.length).toBe(0);
+    el.remove();
+  });
+
+  it('renders 1..4 dynamic city cards with live IANA clocks, phase badges, valid buttons, and remove guards', () => {
+    const el = document.createElement('div');
+    document.body.append(el);
+    const store = createStore({ dayOfYear: 354.44, utcHours: 2 });
+    const onFocus = vi.fn();
+    const panel = mountCityPanel(el, store, onFocus);
+
+    const initialAstro = computeAstronomy(354.44, 23.5, 2);
+    panel.update(store.getState(), initialAstro);
+
+    // Valid HTML5: no nested button inside button
+    expect(el.querySelector('button button')).toBeNull();
+
+    // Slot indices and live IANA clocks + phase badges
+    const melbRow = el.querySelector<HTMLElement>('[data-slot-index="0"]')!;
+    const melbCardBtn = melbRow.querySelector<HTMLButtonElement>('[data-city-card="melbourne"]')!;
+    expect(melbRow.textContent).toContain('13:00 AEDT');
+    expect(melbRow.querySelector('[data-city-phase]')?.getAttribute('data-city-phase')).toBe('day');
+    expect(el.textContent).toContain('02:00 GMT');
+    expect(el.querySelector('[data-city-card-row="london"] [data-city-phase]')?.getAttribute('data-city-phase')).toBe('night');
+
+    // Focus preservation across live clock updates
+    melbCardBtn.focus();
+    store.setUtcHours(3);
+    panel.update(store.getState(), computeAstronomy(354.44, 23.5, 3));
+    expect(el.querySelector('[data-city-card="melbourne"]')).toBe(melbCardBtn);
+    expect(document.activeElement).toBe(melbCardBtn);
+    expect(melbRow.textContent).toContain('14:00 AEDT');
+
+    // Remove drops a city cleanly down to 1 remaining, keeping focus on adjacent city card button
+    const jakartaRemoveBtn = el.querySelector<HTMLButtonElement>('[data-remove-city="jakarta"]')!;
+    jakartaRemoveBtn.focus();
+    jakartaRemoveBtn.click();
+    expect(store.getState().pinnedCityIds).toEqual(['melbourne', 'london']);
+    const afterTwo = store.getState();
+    panel.update(
+      afterTwo,
+      computeAstronomy(
+        afterTwo.dayOfYear,
+        afterTwo.tiltDeg,
+        afterTwo.utcHours,
+        initialAstro.cities.filter((c) => c.city.id !== 'jakarta').map((c) => c.city),
+      ),
+    );
+    expect(el.querySelectorAll('[data-city-card]').length).toBe(2);
+    expect(document.activeElement).toBe(el.querySelector('[data-city-card="london"]'));
+
+    const londonRemoveBtn = el.querySelector<HTMLButtonElement>('[data-remove-city="london"]')!;
+    londonRemoveBtn.focus();
+    londonRemoveBtn.click();
+    const afterOne = store.getState();
+    expect(afterOne.pinnedCityIds).toEqual(['melbourne']);
+    panel.update(
+      afterOne,
+      computeAstronomy(afterOne.dayOfYear, afterOne.tiltDeg, afterOne.utcHours, [initialAstro.cities[0].city]),
+    );
+    expect(el.querySelectorAll('[data-city-card]').length).toBe(1);
+    expect(document.activeElement).toBe(el.querySelector('[data-city-card="melbourne"]'));
+    const lastRemoveBtn = el.querySelector<HTMLButtonElement>('[data-remove-city="melbourne"]')!;
+    expect(lastRemoveBtn.hidden).toBe(true);
+    expect(lastRemoveBtn.disabled).toBe(true);
+
+    panel.dispose();
+    el.remove();
+  });
+
+  it('controls UTC time of day with keyboard wraparound and Live now toggle', () => {
+    const el = document.createElement('div');
+    const store = createStore({ dayOfYear: 354.44, utcHours: 2, liveClock: false });
+    const tc = mountTimeControl(el, store);
+    tc.update(store.getState(), computeAstronomy(354.44, 23.5, 2));
+
+    const slider = el.querySelector<HTMLElement>('[role="slider"]')!;
+    const liveBtn = el.querySelector<HTMLButtonElement>('[data-live-clock]')!;
+    expect(slider.getAttribute('aria-valuemin')).toBe('0');
+    expect(slider.getAttribute('aria-valuemax')).toBe('1425');
+    expect(slider.getAttribute('aria-valuenow')).toBe('120');
+    expect(slider.getAttribute('aria-valuetext')).toBe('02:00 UTC');
+    expect(el.textContent).toContain('02:00 UTC');
+    expect(liveBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // ArrowRight: +15 min
+    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    expect(store.getState().utcHours).toBeCloseTo(2.25, 4);
+
+    // Shift+ArrowRight: +1 hr
+    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true, bubbles: true }));
+    expect(store.getState().utcHours).toBeCloseTo(3.25, 4);
+
+    // Home: 00:00
+    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    expect(store.getState().utcHours).toBe(0);
+
+    // ArrowLeft wraps 00:00 -> 23:45
+    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    expect(store.getState().utcHours).toBeCloseTo(23.75, 4);
+
+    // End: 23:45
+    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    expect(store.getState().utcHours).toBeCloseTo(23.75, 4);
+
+    // Pointer clicks/drags measure rail (not padded track) so edges map to 00:00 and 23:45
+    const track = el.querySelector<HTMLElement>('[data-utc-track]')!;
+    const rail = el.querySelector<HTMLElement>('.time-control__rail')!;
+    mockRect(track, 0, 0, 220, 30);
+    mockRect(rail, 10, 12, 200, 5);
+
+    track.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: 10, clientY: 15, button: 0 }));
+    expect(store.getState().utcHours).toBe(0);
+
+    track.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 210, clientY: 15, button: 0 }));
+    expect(store.getState().utcHours).toBeCloseTo(23.75, 4);
+
+    track.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 210, clientY: 15, button: 0 }));
+
+    // Live now toggles liveClock
+    liveBtn.click();
+    expect(store.getState().liveClock).toBe(true);
+    tc.update(store.getState(), computeAstronomy(store.getState().dayOfYear, 23.5, store.getState().utcHours));
+    expect(liveBtn.getAttribute('aria-pressed')).toBe('true');
+
+    liveBtn.click();
+    expect(store.getState().liveClock).toBe(false);
+    tc.update(store.getState(), computeAstronomy(store.getState().dayOfYear, 23.5, store.getState().utcHours));
+    expect(liveBtn.getAttribute('aria-pressed')).toBe('false');
+
+    tc.dispose();
+    expect(el.children.length).toBe(0);
+  });
+
+  it('switches Stylized | Satellite globeStyle in 3D and disables cleanly in 2D', () => {
+    const topBar = document.createElement('div');
+    const stageHud = document.createElement('div');
+    const legend = document.createElement('div');
+    const liveRegion = document.createElement('div');
+    const store = createStore({ webglAvailable: true, renderMode: '3d', globeStyle: 'satellite' });
+    const controls = mountControls({ topBar, stageHud, legend, liveRegion }, store);
+
+    controls.update(store.getState(), computeAstronomy(354.44, 23.5, 2));
+    const stylizedBtn = topBar.querySelector<HTMLButtonElement>('[data-globe-style="stylized"]')!;
+    const satelliteBtn = topBar.querySelector<HTMLButtonElement>('[data-globe-style="satellite"]')!;
+
+    expect(stylizedBtn.disabled).toBe(false);
+    expect(satelliteBtn.disabled).toBe(false);
+    expect(satelliteBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(stylizedBtn.getAttribute('aria-pressed')).toBe('false');
+
+    stylizedBtn.click();
+    expect(store.getState().globeStyle).toBe('stylized');
+    controls.update(store.getState(), computeAstronomy(354.44, 23.5, 2));
+    expect(stylizedBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(satelliteBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(liveRegion.textContent).toContain('Stylized');
+
+    store.setRenderMode('2d');
+    controls.update(store.getState(), computeAstronomy(354.44, 23.5, 2));
+    expect(stylizedBtn.disabled).toBe(true);
+    expect(satelliteBtn.disabled).toBe(true);
+    expect(stylizedBtn.title).toBe('Satellite view requires 3D');
+    expect(satelliteBtn.title).toBe('Satellite view requires 3D');
+
+    stylizedBtn.click();
+    satelliteBtn.click();
+    expect(store.getState().globeStyle).toBe('stylized');
+
+    controls.dispose();
   });
 });

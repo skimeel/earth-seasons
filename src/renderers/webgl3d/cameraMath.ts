@@ -78,3 +78,23 @@ export function lerpAngleShortest(fromRad: number, toRad: number, t: number): nu
   const delta = ((((toRad - fromRad + Math.PI) % TWO_PI) + TWO_PI) % TWO_PI) - Math.PI;
   return fromRad + delta * t;
 }
+
+/**
+ * Computes the Y-axis spin angle (radians) that aligns the UTC subsolar meridian
+ * directly toward the Sun for the given ecliptic longitude and UTC hour.
+ */
+export function getUtcSpinRad(eclipticLonDeg: number, utcHours: number): number {
+  const subsolarLonDeg = (12 - utcHours) * 15;
+  const rawRad = (eclipticLonDeg + 90 - subsolarLonDeg) * DEG_TO_RAD;
+  return Math.atan2(Math.sin(rawRad), Math.cos(rawRad));
+}
+
+/**
+ * Computes the Sun-relative camera azimuth offset (radians) needed to face a
+ * city's live 3D longitude at `utcHours` without altering Earth's spin clock.
+ */
+export function getCityFocusCameraAzimuthOffset(cityLonDeg: number, utcHours: number): number {
+  const hourAngleDeg = cityLonDeg + (utcHours - 12) * 15;
+  const rawRad = (hourAngleDeg - 90) * DEG_TO_RAD;
+  return Math.atan2(Math.sin(rawRad), Math.cos(rawRad));
+}

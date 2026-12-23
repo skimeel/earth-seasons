@@ -1,6 +1,5 @@
-import { CITIES } from '../data/cities';
 import type { AppStore } from '../engine/store';
-import type { CityId } from '../types';
+import type { CityConfig, CityId, DaylightPhase } from '../types';
 import type { UiComponent } from './scrubber';
 
 export type { UiComponent } from './scrubber';
@@ -11,19 +10,49 @@ const ARC_VX = 6;
 const ARC_VY = 19;
 const ARC_R = 15;
 
+const PHASE_LABELS: Record<DaylightPhase, string> = {
+  day: 'Day',
+  twilight: 'Twilight',
+  night: 'Night',
+};
+
 interface CityCardRefs {
-  button: HTMLButtonElement;
+  row: HTMLDivElement;
+  mainBtn: HTMLButtonElement;
+  removeBtn: HTMLButtonElement;
+  nameEl: HTMLSpanElement;
+  regionEl: HTMLSpanElement;
+  clockEl: HTMLSpanElement;
+  phaseEl: HTMLSpanElement;
   daylightEl: HTMLSpanElement;
   barFillEl: HTMLSpanElement;
   sunRayEl: SVGLineElement;
   sunDotEl: SVGCircleElement;
   angleEl: HTMLSpanElement;
   seasonEl: HTMLSpanElement;
-  clickHandler: () => void;
+  focusHandler: () => void;
+  removeHandler: () => void;
 }
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
+}
+
+function createCloseIcon(): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 14 14');
+  svg.setAttribute('width', '12');
+  svg.setAttribute('height', '12');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('class', 'city-card__remove-icon');
+  const path = document.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', 'M3.25 3.25 10.75 10.75M10.75 3.25 3.25 10.75');
+  path.setAttribute('fill', 'none');
+  path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '1.6');
+  path.setAttribute('stroke-linecap', 'round');
+  svg.append(path);
+  return svg;
 }
 
 function createElevationArc(): {
@@ -33,8 +62,8 @@ function createElevationArc(): {
 } {
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 28 22');
-  svg.setAttribute('width', '28');
-  svg.setAttribute('height', '22');
+  svg.setAttribute('width', '26');
+  svg.setAttribute('height', '20');
   svg.setAttribute('aria-hidden', 'true');
   svg.setAttribute('class', 'city-card__arc');
 
@@ -67,6 +96,134 @@ function createElevationArc(): {
   return { svg, sunRay, sunDot };
 }
 
+function createCard(
+  city: CityConfig,
+  store: AppStore,
+  onFocusCity: (id: CityId) => void,
+  onBeforeRemove: (row: HTMLDivElement) => void,
+  onRemoveFailed: () => void,
+): CityCardRefs {
+  const row = document.createElement('div');
+  row.className = 'city-card';
+  row.setAttribute('data-city-card-row', city.id);
+  row.setAttribute('data-selected', 'false');
+
+  const mainBtn = document.createElement('button');
+  mainBtn.type = 'button';
+  mainBtn.className = 'city-card__main';
+  mainBtn.setAttribute('data-city-card', city.id);
+  mainBtn.setAttribute('aria-pressed', 'false');
+
+  const header = document.createElement('span');
+  header.className = 'city-card__header';
+
+  const nameEl = document.createElement('span');
+  nameEl.className = 'city-card__name';
+  nameEl.textContent = city.name;
+
+  const regionEl = document.createElement('span');
+  regionEl.className = 'city-card__region';
+  regionEl.textContent = city.regionLabel;
+  header.append(nameEl, regionEl);
+
+  const metaRow = document.createElement('span');
+  metaRow.className = 'city-card__meta';
+
+  const clockEl = document.createElement('span');
+  clockEl.className = 'city-card__clock tabular-nums';
+  clockEl.setAttribute('data-city-clock', '');
+
+  const phaseEl = document.createElement('span');
+  phaseEl.className = 'city-card__phase';
+  phaseEl.setAttribute('data-city-phase', 'day');
+
+  metaRow.append(clockEl, phaseEl);
+
+  const daylightRow = document.createElement('span');
+  daylightRow.className = 'city-card__daylight-row';
+
+  const metricLabel = document.createElement('span');
+  metricLabel.className = 'city-card__metric-label';
+  metricLabel.textContent = 'Daylight';
+
+  const daylightEl = document.createElement('span');
+  daylightEl.className = 'city-card__daylight tabular-nums';
+  daylightEl.setAttribute('data-city-daylight', '');
+  daylightRow.append(metricLabel, daylightEl);
+
+  const bar = document.createElement('span');
+  bar.className = 'city-card__bar';
+  bar.setAttribute('aria-hidden', 'true');
+
+  const barFillEl = document.createElement('span');
+  barFillEl.className = 'city-card__bar-fill';
+  barFillEl.setAttribute('data-city-bar-fill', '');
+  barFillEl.style.transformOrigin = 'left center';
+  bar.append(barFillEl);
+
+  const footer = document.createElement('span');
+  footer.className = 'city-card__footer';
+
+  const elevation = document.createElement('span');
+  elevation.className = 'city-card__elevation';
+
+  const { svg: arcSvg, sunRay: sunRayEl, sunDot: sunDotEl } = createElevationArc();
+
+  const angleEl = document.createElement('span');
+  angleEl.className = 'city-card__angle tabular-nums';
+  angleEl.setAttribute('data-city-angle', '');
+  elevation.append(arcSvg, angleEl);
+
+  const seasonEl = document.createElement('span');
+  seasonEl.className = 'city-card__season';
+  seasonEl.setAttribute('data-city-season', '');
+
+  footer.append(elevation, seasonEl);
+  mainBtn.append(header, metaRow, daylightRow, bar, footer);
+
+  const removeBtn = document.createElement('button');
+  removeBtn.type = 'button';
+  removeBtn.className = 'city-card__remove';
+  removeBtn.setAttribute('data-remove-city', city.id);
+  removeBtn.setAttribute('aria-label', `Remove ${city.name}`);
+  removeBtn.append(createCloseIcon());
+
+  const focusHandler = () => {
+    store.selectCity(city.id);
+    onFocusCity(city.id);
+  };
+  const removeHandler = () => {
+    onBeforeRemove(row);
+    const removed = store.removePinnedCity(city.id);
+    if (!removed) {
+      onRemoveFailed();
+    }
+  };
+
+  mainBtn.addEventListener('click', focusHandler);
+  removeBtn.addEventListener('click', removeHandler);
+
+  row.append(mainBtn, removeBtn);
+
+  return {
+    row,
+    mainBtn,
+    removeBtn,
+    nameEl,
+    regionEl,
+    clockEl,
+    phaseEl,
+    daylightEl,
+    barFillEl,
+    sunRayEl,
+    sunDotEl,
+    angleEl,
+    seasonEl,
+    focusHandler,
+    removeHandler,
+  };
+}
+
 export function mountCityPanel(
   container: HTMLElement,
   store: AppStore,
@@ -78,99 +235,64 @@ export function mountCityPanel(
   root.setAttribute('aria-label', 'City comparison');
 
   const cards = new Map<CityId, CityCardRefs>();
-
-  for (const city of CITIES) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = `city-card city-card--${city.id}`;
-    button.setAttribute('data-city-card', city.id);
-    button.setAttribute('aria-pressed', 'false');
-
-    const header = document.createElement('span');
-    header.className = 'city-card__header';
-
-    const nameEl = document.createElement('span');
-    nameEl.className = 'city-card__name';
-    nameEl.textContent = city.name;
-
-    const regionEl = document.createElement('span');
-    regionEl.className = `city-card__region city-card__region--${city.id}`;
-    regionEl.textContent = city.regionLabel;
-    header.append(nameEl, regionEl);
-
-    const daylightRow = document.createElement('span');
-    daylightRow.className = 'city-card__daylight-row';
-
-    const metricLabel = document.createElement('span');
-    metricLabel.className = 'city-card__metric-label';
-    metricLabel.textContent = 'Daylight';
-
-    const daylightEl = document.createElement('span');
-    daylightEl.className = 'city-card__daylight tabular-nums';
-    daylightEl.setAttribute('data-city-daylight', '');
-    daylightRow.append(metricLabel, daylightEl);
-
-    const bar = document.createElement('span');
-    bar.className = 'city-card__bar';
-    bar.setAttribute('aria-hidden', 'true');
-
-    const barFillEl = document.createElement('span');
-    barFillEl.className = 'city-card__bar-fill';
-    barFillEl.setAttribute('data-city-bar-fill', '');
-    barFillEl.style.transformOrigin = 'left center';
-    bar.append(barFillEl);
-
-    const footer = document.createElement('span');
-    footer.className = 'city-card__footer';
-
-    const elevation = document.createElement('span');
-    elevation.className = 'city-card__elevation';
-
-    const { svg: arcSvg, sunRay: sunRayEl, sunDot: sunDotEl } = createElevationArc();
-
-    const angleEl = document.createElement('span');
-    angleEl.className = 'city-card__angle tabular-nums';
-    angleEl.setAttribute('data-city-angle', '');
-    elevation.append(arcSvg, angleEl);
-
-    const seasonEl = document.createElement('span');
-    seasonEl.className = 'city-card__season';
-    seasonEl.setAttribute('data-city-season', '');
-
-    footer.append(elevation, seasonEl);
-    button.append(header, daylightRow, bar, footer);
-
-    const clickHandler = () => {
-      store.selectCity(city.id);
-      onFocusCity(city.id);
-    };
-    button.addEventListener('click', clickHandler);
-
-    cards.set(city.id, {
-      button,
-      daylightEl,
-      barFillEl,
-      sunRayEl,
-      sunDotEl,
-      angleEl,
-      seasonEl,
-      clickHandler,
-    });
-    root.append(button);
-  }
-
+  let pendingFocusIndex: number | null = null;
   container.replaceChildren(root);
+
+  const onBeforeRemove = (row: HTMLDivElement) => {
+    const idx = Array.prototype.indexOf.call(root.children, row);
+    pendingFocusIndex = idx >= 0 ? idx : null;
+  };
+  const onRemoveFailed = () => {
+    pendingFocusIndex = null;
+  };
 
   return {
     update(state, astronomy) {
-      for (const snap of astronomy.cities) {
-        const refs = cards.get(snap.city.id);
-        if (!refs) {
-          continue;
+      const activeIds = new Set(astronomy.cities.map((snap) => snap.city.id));
+      let removedAny = false;
+      for (const [id, refs] of cards.entries()) {
+        if (!activeIds.has(id)) {
+          refs.mainBtn.removeEventListener('click', refs.focusHandler);
+          refs.removeBtn.removeEventListener('click', refs.removeHandler);
+          refs.row.remove();
+          cards.delete(id);
+          removedAny = true;
         }
-        const selected = state.selectedCity === snap.city.id;
-        refs.button.setAttribute('aria-pressed', String(selected));
-        refs.button.setAttribute('data-selected', String(selected));
+      }
+
+      const isOnlyCity = astronomy.cities.length <= 1;
+
+      astronomy.cities.forEach((snap, index) => {
+        const cityId = snap.city.id;
+        let refs = cards.get(cityId);
+        if (!refs) {
+          refs = createCard(snap.city, store, onFocusCity, onBeforeRemove, onRemoveFailed);
+          cards.set(cityId, refs);
+        }
+
+        const slotIndex = Math.min(index, 3);
+        refs.row.setAttribute('data-slot-index', String(slotIndex));
+
+        if (root.children[index] !== refs.row) {
+          root.insertBefore(refs.row, root.children[index] ?? null);
+        }
+
+        const selected = state.selectedCity === cityId;
+        refs.row.setAttribute('data-selected', String(selected));
+        refs.mainBtn.setAttribute('aria-pressed', String(selected));
+        refs.mainBtn.setAttribute('data-selected', String(selected));
+
+        refs.removeBtn.hidden = isOnlyCity;
+        refs.removeBtn.disabled = isOnlyCity;
+
+        refs.nameEl.textContent = snap.city.name;
+        refs.regionEl.textContent = snap.city.regionLabel;
+
+        const clockText = `${snap.localTimeFormatted} ${snap.timeZoneShort}`;
+        const phaseLabel = PHASE_LABELS[snap.daylightPhase];
+        refs.clockEl.textContent = clockText;
+        refs.phaseEl.textContent = phaseLabel;
+        refs.phaseEl.setAttribute('data-city-phase', snap.daylightPhase);
 
         refs.daylightEl.textContent = snap.daylightFormatted;
         const ratio = clamp(snap.daylightHours / 24, 0, 1);
@@ -187,16 +309,24 @@ export function mountCityPanel(
         const angleText = `${snap.noonAngleDeg.toFixed(1)}°`;
         refs.angleEl.textContent = angleText;
         refs.seasonEl.textContent = snap.seasonLabel;
-        refs.button.setAttribute(
+        refs.mainBtn.setAttribute(
           'aria-label',
-          `${snap.city.name}, ${snap.city.regionLabel}. Daylight ${snap.daylightFormatted}, noon sun ${angleText}, ${snap.seasonLabel}`,
+          `${snap.city.name}, ${snap.city.regionLabel}, ${clockText}, ${phaseLabel}. Daylight ${snap.daylightFormatted}, noon sun ${angleText}, ${snap.seasonLabel}`,
         );
+      });
+
+      if (removedAny && pendingFocusIndex !== null && astronomy.cities.length > 0) {
+        const targetIndex = Math.min(pendingFocusIndex, astronomy.cities.length - 1);
+        const targetId = astronomy.cities[targetIndex].city.id;
+        pendingFocusIndex = null;
+        cards.get(targetId)?.mainBtn.focus({ preventScroll: true });
       }
     },
 
     dispose() {
       for (const refs of cards.values()) {
-        refs.button.removeEventListener('click', refs.clickHandler);
+        refs.mainBtn.removeEventListener('click', refs.focusHandler);
+        refs.removeBtn.removeEventListener('click', refs.removeHandler);
       }
       cards.clear();
       container.replaceChildren();

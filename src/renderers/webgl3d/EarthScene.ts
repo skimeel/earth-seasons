@@ -24,17 +24,21 @@ import {
   SphereGeometry,
   Sprite,
   SpriteMaterial,
+  type Texture,
+  TextureLoader,
   Vector3,
   WebGLRenderer,
 } from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { CITIES } from '../../data/cities';
+import { getCityById } from '../../data/worldCities';
 import { SNAP_MARKERS } from '../../engine/astronomy';
 import type {
   AppState,
   AstronomySnapshot,
   CameraMode,
+  CityConfig,
   CityId,
+  GlobeStyle,
   TiltAngle,
 } from '../../types';
 import type { EarthRenderer } from '../types';
@@ -42,18 +46,19 @@ import {
   EARTH_RADIUS,
   ORBIT_RADIUS,
   type Vec3,
+  getCityFocusCameraAzimuthOffset,
   getEarthOrbitPosition,
   getSunDirectionFromEarth,
   getSunRelativeCameraPosition,
-  getTargetSpinForCity,
+  getUtcSpinRad,
   latLonToSpherePoint,
   lerpAngleShortest,
 } from './cameraMath';
+import { type SatelliteEarthMaterial, createSatelliteEarthMaterial } from './earthShader';
 import { drawBaseEarthCanvas, drawClimateBandsCanvas } from './textures';
 
 const DEG_TO_RAD = Math.PI / 180;
 const TWO_PI = Math.PI * 2;
-const SPIN_SPEED_RAD_PER_SEC = TWO_PI / 24;
 
 const EARTH_DEFAULT_DISTANCE = 6.6;
 const EARTH_DEFAULT_ELEVATION_RAD = 0.24;
@@ -68,19 +73,18 @@ const ORBIT_MAX_DISTANCE = 42;
 const ORBIT_EARTH_SCALE = 1.55;
 
 const TILT_TRANSITION_MS = 350;
+const UTC_SPIN_TRANSITION_MS = 120;
 const CAMERA_TRANSITION_MS = 600;
 const CITY_FOCUS_MS = 450;
 const DAMPING_SETTLE_MS = 450;
+const DISCRETE_UTC_JUMP_HOURS = 0.25;
 
 const TILT_ARC_RADIUS = 2.02;
 const TILT_ARC_SEGMENTS = 24;
 const ORBIT_SEGMENTS = 96;
+const SUN_LEFT_ALIGN_TOLERANCE_RAD = 0.35;
 
-const CITY_ACCENTS: Record<CityId, number> = {
-  melbourne: 0xfbbf24,
-  london: 0x7dd3fc,
-  jakarta: 0xfb923c,
-};
+const PIN_SLOT_COLORS = [0xfbbf24, 0x38bdf8, 0xfb923c, 0xa78bfa] as const;
 
 const UP_AXIS = new Vector3(0, 1, 0);
 
@@ -121,6 +125,8 @@ function createSolarHaloTexture(): CanvasTexture {
 interface CityPinEntry {
   cityId: CityId;
   lonDeg: number;
+  group: Group;
+  accentMat: MeshBasicMaterial;
   highlightRing: Mesh;
   highlightMat: MeshBasicMaterial;
 }
@@ -137,6 +143,60 @@ interface SpinTransition {
   toRad: number;
   startMs: number;
   durationMs: number;
+}
+
+interface AzimuthTransition {
+  fromRad: number;
+  toRad: number;
+  startMs: number;
+  durationMs: number;
+}
+
+export interface Webgl3dRendererOptions {
+  onContextLost?: () => void;
+  onSunLeftAlignedChange?: (aligned: boolean) => void;
+  loadSatelliteTextures?: () => Promise<{ day: Texture; night: Texture }>;
+}
+
+const SATELLITE_DAY_URL = '/textures/earth-day.webp';
+const SATELLITE_NIGHT_URL = '/textures/earth-night.webp';
+
+async function defaultLoadSatelliteTextures(): Promise<{ day: Texture; night: Texture }> {
+  const loader = new TextureLoader();
+  const loadOne = (url: string): Promise<Texture> =>
+    new Promise((resolve, reject) => {
+      loader.load(
+        url,
+        (tex) => {
+          tex.colorSpace = SRGBColorSpace;
+          tex.anisotropy = 4;
+          resolve(tex);
+        },
+        undefined,
+        reject,
+      );
+    });
+
+  const [dayResult, nightResult] = await Promise.allSettled([
+    loadOne(SATELLITE_DAY_URL),
+    loadOne(SATELLITE_NIGHT_URL),
+  ]);
+  if (dayResult.status === 'fulfilled' && nightResult.status === 'fulfilled') {
+    return { day: dayResult.value, night: nightResult.value };
+  }
+  if (dayResult.status === 'fulfilled') {
+    dayResult.value.dispose();
+  }
+  if (nightResult.status === 'fulfilled') {
+    nightResult.value.dispose();
+  }
+  if (dayResult.status === 'rejected') {
+    throw dayResult.reason;
+  }
+  if (nightResult.status === 'rejected') {
+    throw nightResult.reason;
+  }
+  throw new Error('Failed to load satellite textures');
 }
 
 interface CameraTransition {
@@ -171,7 +231,7 @@ export function resolveCancelledCameraTransition(
   };
 }
 
-export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): EarthRenderer {
+export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRenderer {
   let containerEl: HTMLElement | null = null;
   let renderer: WebGLRenderer | null = null;
   let scene: Scene | null = null;
@@ -180,17 +240,30 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
   let resizeObserver: ResizeObserver | null = null;
 
   let orbitPropsGroup: Group | null = null;
+  let sunGroup: Group | null = null;
   let earthOrbitGroup: Group | null = null;
   let tiltGroup: Group | null = null;
   let spinGroup: Group | null = null;
+  let dynamicPinsGroup: Group | null = null;
+  let earthMesh: Mesh | null = null;
+  let stylizedEarthMat: MeshStandardMaterial | null = null;
+  let satelliteEarthMat: SatelliteEarthMaterial | null = null;
   let climateMesh: Mesh | null = null;
   let sunLight: DirectionalLight | null = null;
   let tiltArcLine: Line | null = null;
   let tiltArcAttr: Float32BufferAttribute | null = null;
 
+  let pinStemGeo: CylinderGeometry | null = null;
+  let pinStemMat: MeshBasicMaterial | null = null;
+  let pinHeadGeo: SphereGeometry | null = null;
+  let pinAnchorGeo: SphereGeometry | null = null;
+  let pinRingGeo: RingGeometry | null = null;
+
   let baseTexture: CanvasTexture | null = null;
   let climateTexture: CanvasTexture | null = null;
   let climateCanvas: HTMLCanvasElement | null = null;
+  let loadedDayTex: Texture | null = null;
+  let loadedNightTex: Texture | null = null;
   const disposableGeometries: BufferGeometry[] = [];
   const disposableMaterials: (
     | MeshBasicMaterial
@@ -202,13 +275,21 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
   )[] = [];
   const disposableTextures: CanvasTexture[] = [];
   const cityPins = new Map<CityId, CityPinEntry>();
+  let latestCities: CityConfig[] = [];
+  let pinnedSignature = '';
 
   let rafId = 0;
-  let lastFrameMs = 0;
   let disposed = false;
   let contextLost = false;
+  let mountGeneration = 0;
+
+  let currentGlobeStyle: GlobeStyle = 'stylized';
+  let satelliteTexturesLoaded = false;
+  let satelliteLoadInFlight = false;
+  let satelliteLoadFailed = false;
 
   let currentEclipticLonDeg = 270;
+  let currentUtcHours = 2;
   let prevEclipticLonRad = 270 * DEG_TO_RAD;
   const prevEarthPos = new Vector3();
   const earthPosVec = new Vector3();
@@ -229,6 +310,7 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
   let userDistance = EARTH_DEFAULT_DISTANCE;
   let userElevationRad = EARTH_DEFAULT_ELEVATION_RAD;
   let userAzimuthOffsetRad = 0;
+  let lastSunLeftAligned: boolean | null = null;
 
   let isUserDragging = false;
   let isApplyingCamera = false;
@@ -236,6 +318,7 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
 
   let tiltTransition: TiltTransition | null = null;
   let spinTransition: SpinTransition | null = null;
+  let azimuthTransition: AzimuthTransition | null = null;
   let cameraTransition: CameraTransition | null = null;
 
   function trackGeometry<T extends BufferGeometry>(geo: T): T {
@@ -281,10 +364,26 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
     tiltArcAttr.needsUpdate = true;
   }
 
-  function syncOrbitPropsVisibility(): void {
-    if (orbitPropsGroup) {
-      orbitPropsGroup.visible = currentCameraMode === 'orbit' || cameraTransition !== null;
+  function syncSunLeftAligned(): void {
+    const aligned =
+      currentCameraMode === 'earth' &&
+      cameraTransition === null &&
+      Math.abs(normalizeAngleRad(userAzimuthOffsetRad)) < SUN_LEFT_ALIGN_TOLERANCE_RAD;
+    if (aligned !== lastSunLeftAligned) {
+      lastSunLeftAligned = aligned;
+      opts?.onSunLeftAlignedChange?.(aligned);
     }
+  }
+
+  function syncOrbitPropsVisibility(): void {
+    const showOrbit = currentCameraMode === 'orbit' || cameraTransition !== null;
+    if (orbitPropsGroup) {
+      orbitPropsGroup.visible = showOrbit;
+    }
+    if (sunGroup) {
+      sunGroup.visible = showOrbit;
+    }
+    syncSunLeftAligned();
   }
 
   function applySunAndEarthPosition(): void {
@@ -292,8 +391,8 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
     earthPosVec.set(pos.x, pos.y, pos.z);
     earthOrbitGroup?.position.copy(earthPosVec);
 
+    const sunDir = getSunDirectionFromEarth(currentEclipticLonDeg);
     if (sunLight) {
-      const sunDir = getSunDirectionFromEarth(currentEclipticLonDeg);
       sunLight.position.set(
         pos.x + sunDir.x * 24,
         pos.y + sunDir.y * 24,
@@ -301,6 +400,129 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
       );
       sunLight.target.position.copy(earthPosVec);
     }
+    satelliteEarthMat?.setSunDirection(sunDir);
+  }
+
+  function applyEarthMaterial(): void {
+    if (!earthMesh || !stylizedEarthMat) {
+      return;
+    }
+    if (currentGlobeStyle === 'satellite' && satelliteTexturesLoaded && satelliteEarthMat) {
+      earthMesh.material = satelliteEarthMat.material;
+    } else {
+      earthMesh.material = stylizedEarthMat;
+    }
+  }
+
+  function maybeLoadSatelliteTextures(): void {
+    if (
+      disposed ||
+      contextLost ||
+      !scene ||
+      currentGlobeStyle !== 'satellite' ||
+      satelliteTexturesLoaded ||
+      satelliteLoadInFlight ||
+      satelliteLoadFailed
+    ) {
+      return;
+    }
+    satelliteLoadInFlight = true;
+    const gen = mountGeneration;
+    const loader = opts?.loadSatelliteTextures ?? defaultLoadSatelliteTextures;
+    loader()
+      .then(({ day, night }) => {
+        if (disposed || contextLost || !scene || gen !== mountGeneration) {
+          day.dispose();
+          night.dispose();
+          return;
+        }
+        satelliteLoadInFlight = false;
+        loadedDayTex = day;
+        loadedNightTex = night;
+        satelliteEarthMat = createSatelliteEarthMaterial();
+        satelliteEarthMat.setTextures(day, night);
+        satelliteEarthMat.setSunDirection(getSunDirectionFromEarth(currentEclipticLonDeg));
+        satelliteTexturesLoaded = true;
+        applyEarthMaterial();
+      })
+      .catch(() => {
+        if (gen !== mountGeneration) {
+          return;
+        }
+        satelliteLoadInFlight = false;
+        satelliteLoadFailed = true;
+        applyEarthMaterial();
+      });
+  }
+
+  function clearDynamicPins(): void {
+    for (const entry of cityPins.values()) {
+      dynamicPinsGroup?.remove(entry.group);
+      entry.accentMat.dispose();
+      entry.highlightMat.dispose();
+    }
+    cityPins.clear();
+    pinnedSignature = '';
+  }
+
+  function syncCityPins(cities: readonly CityConfig[]): void {
+    const signature = cities.map((c) => c.id).join(',');
+    if (signature === pinnedSignature) {
+      return;
+    }
+    clearDynamicPins();
+    pinnedSignature = signature;
+
+    if (!dynamicPinsGroup || !pinStemGeo || !pinStemMat || !pinHeadGeo || !pinAnchorGeo || !pinRingGeo) {
+      return;
+    }
+
+    const outward = new Vector3();
+    cities.forEach((city, slotIndex) => {
+      const p = latLonToSpherePoint(city.lat, city.lon, EARTH_RADIUS * 1.015);
+      const pinGroup = new Group();
+      pinGroup.name = `city-pin-${city.id}`;
+      pinGroup.userData = { cityId: city.id, slot: slotIndex };
+      pinGroup.position.set(p.x, p.y, p.z);
+      outward.set(p.x, p.y, p.z).normalize();
+      pinGroup.quaternion.setFromUnitVectors(UP_AXIS, outward);
+
+      const accent = PIN_SLOT_COLORS[slotIndex % PIN_SLOT_COLORS.length];
+      const accentMat = new MeshBasicMaterial({ color: accent });
+
+      const anchor = new Mesh(pinAnchorGeo!, accentMat);
+      pinGroup.add(anchor);
+
+      const stem = new Mesh(pinStemGeo!, pinStemMat!);
+      stem.position.set(0, 0.065, 0);
+      pinGroup.add(stem);
+
+      const head = new Mesh(pinHeadGeo!, accentMat);
+      head.position.set(0, 0.145, 0);
+      pinGroup.add(head);
+
+      const highlightMat = new MeshBasicMaterial({
+        color: accent,
+        side: DoubleSide,
+        transparent: true,
+        opacity: 0.9,
+        depthWrite: false,
+      });
+      const highlightRing = new Mesh(pinRingGeo!, highlightMat);
+      highlightRing.position.set(0, 0.02, 0);
+      highlightRing.visible = false;
+      pinGroup.add(highlightRing);
+
+      dynamicPinsGroup!.add(pinGroup);
+      cityPins.set(city.id, {
+        cityId: city.id,
+        lonDeg: city.lon,
+        group: pinGroup,
+        accentMat,
+        highlightRing,
+        highlightMat,
+      });
+    });
   }
 
   function applyEarthControlsBounds(mode: CameraMode): void {
@@ -411,12 +633,16 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
     currentCameraMode = nextMode;
     isUserDragging = false;
     dampingUntilMs = 0;
+    if (nextMode === 'orbit') {
+      azimuthTransition = null;
+    }
     syncOrbitPropsVisibility();
   }
 
   function handleControlsStart(): void {
     isUserDragging = true;
     dampingUntilMs = 0;
+    azimuthTransition = null;
     const activeTransition = cameraTransition;
     cameraTransition = null;
     if (activeTransition) {
@@ -449,6 +675,7 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
       return;
     }
     syncUserOffsetsFromCamera();
+    syncSunLeftAligned();
     if (!isUserDragging && !reducedMotion) {
       dampingUntilMs = performance.now() + 260;
     }
@@ -497,9 +724,6 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
       return;
     }
 
-    const dt = lastFrameMs === 0 ? 0 : Math.min((nowMs - lastFrameMs) / 1000, 0.1);
-    lastFrameMs = nowMs;
-
     // Smooth axial tilt animation
     if (tiltTransition) {
       const t =
@@ -517,22 +741,41 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
       updateTiltArc(currentTiltRad);
     }
 
-    // Smooth city focus rotation or gentle continuous daily spin
-    if (spinGroup) {
-      if (spinTransition) {
+    // Smooth UTC-coupled spin transition on discrete jumps (no decorative drift)
+    if (spinGroup && spinTransition) {
+      const t =
+        spinTransition.durationMs <= 0
+          ? 1
+          : clamp((nowMs - spinTransition.startMs) / spinTransition.durationMs, 0, 1);
+      const e = easeOutCubic(t);
+      spinGroup.rotation.y =
+        t >= 1
+          ? spinTransition.toRad
+          : normalizeAngleRad(lerpAngleShortest(spinTransition.fromRad, spinTransition.toRad, e));
+      if (t >= 1) {
+        spinTransition = null;
+      }
+    }
+
+    // Smooth Sun-relative camera azimuth transition for city focus
+    if (azimuthTransition) {
+      if (currentCameraMode !== 'earth' || cameraTransition) {
+        azimuthTransition = null;
+      } else {
         const t =
-          spinTransition.durationMs <= 0
+          azimuthTransition.durationMs <= 0
             ? 1
-            : clamp((nowMs - spinTransition.startMs) / spinTransition.durationMs, 0, 1);
+            : clamp((nowMs - azimuthTransition.startMs) / azimuthTransition.durationMs, 0, 1);
         const e = easeOutCubic(t);
-        spinGroup.rotation.y = lerpAngleShortest(spinTransition.fromRad, spinTransition.toRad, e);
+        userAzimuthOffsetRad =
+          t >= 1
+            ? azimuthTransition.toRad
+            : normalizeAngleRad(
+                lerpAngleShortest(azimuthTransition.fromRad, azimuthTransition.toRad, e),
+              );
         if (t >= 1) {
-          spinTransition = null;
+          azimuthTransition = null;
         }
-      } else if (!reducedMotion && dt > 0) {
-        spinGroup.rotation.y = normalizeAngleRad(
-          spinGroup.rotation.y + SPIN_SPEED_RAD_PER_SEC * dt,
-        );
       }
     }
 
@@ -617,6 +860,8 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
     prevEarthPos.copy(earthPosVec);
     prevEclipticLonRad = eclipticLonRad;
 
+    satelliteEarthMat?.setSunDirection(getSunDirectionFromEarth(currentEclipticLonDeg));
+    syncSunLeftAligned();
     updateCityHighlightRings(nowMs);
     renderer.render(scene, camera);
 
@@ -627,11 +872,21 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
     const newScene = new Scene();
     scene = newScene;
 
+    // Earth orbit group positioned along the ecliptic (kept first Group child on scene)
+    earthOrbitGroup = new Group();
+    newScene.add(earthOrbitGroup);
+
+    // Orbital ring, equinox/solstice markers, and Sun sphere/halo (hidden in Earth close-up mode)
+    orbitPropsGroup = new Group();
+    newScene.add(orbitPropsGroup);
+
     // Warm Sun core + crisp inner highlight + soft additive radial glow sprite
+    sunGroup = new Group();
+    sunGroup.name = 'sun-group';
     const sunCoreGeo = trackGeometry(new SphereGeometry(1.45, 32, 24));
     const sunCoreMat = trackMaterial(new MeshBasicMaterial({ color: 0xfbbf24 }));
     const sunCore = new Mesh(sunCoreGeo, sunCoreMat);
-    newScene.add(sunCore);
+    sunGroup.add(sunCore);
 
     const sunHaloTexture = trackTexture(createSolarHaloTexture());
     const sunHaloMat = trackMaterial(
@@ -645,15 +900,8 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
     );
     const sunHalo = new Sprite(sunHaloMat);
     sunHalo.scale.set(7.2, 7.2, 1);
-    newScene.add(sunHalo);
-
-    // Earth orbit group positioned along the ecliptic (kept first Group child on scene)
-    earthOrbitGroup = new Group();
-    newScene.add(earthOrbitGroup);
-
-    // Orbital ring and equinox/solstice markers (hidden in Earth close-up mode)
-    orbitPropsGroup = new Group();
-    newScene.add(orbitPropsGroup);
+    sunGroup.add(sunHalo);
+    orbitPropsGroup.add(sunGroup);
 
     // Orbital ring at ORBIT_RADIUS
     const orbitPositions = new Float32Array(ORBIT_SEGMENTS * 3);
@@ -776,7 +1024,7 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
           varying vec3 vViewPos;
           void main() {
             float edge = clamp(-dot(normalize(vNormal), normalize(vViewPos)) / 0.46, 0.0, 1.0);
-            float glow = pow(edge, 2.4) * 0.58;
+            float glow = (edge > 0.0 ? pow(edge, 2.4) : 0.0) * 0.58;
             gl_FragColor = vec4(uColor, glow);
           }
         `,
@@ -818,20 +1066,21 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
     spinGroup = new Group();
     tiltGroup.add(spinGroup);
 
-    // Base Earth sphere with procedural equirectangular canvas texture
+    // Base Earth sphere with procedural equirectangular canvas texture (instant fallback)
     const baseCanvas = document.createElement('canvas');
     drawBaseEarthCanvas(baseCanvas);
     baseTexture = trackTexture(new CanvasTexture(baseCanvas));
     baseTexture.colorSpace = SRGBColorSpace;
     const earthGeo = trackGeometry(new SphereGeometry(EARTH_RADIUS, 48, 32));
-    const earthMat = trackMaterial(
+    stylizedEarthMat = trackMaterial(
       new MeshStandardMaterial({
         map: baseTexture,
         roughness: 0.85,
         metalness: 0.05,
       }),
     );
-    spinGroup.add(new Mesh(earthGeo, earthMat));
+    earthMesh = new Mesh(earthGeo, stylizedEarthMat);
+    spinGroup.add(earthMesh);
 
     // Climate bands overlay sphere (redrawn only on tilt/visibility change)
     climateCanvas = document.createElement('canvas');
@@ -855,58 +1104,17 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
     climateMesh.visible = false;
     spinGroup.add(climateMesh);
 
-    // Raised, high-contrast city pins with selection ring
-    const stemGeo = trackGeometry(new CylinderGeometry(0.018, 0.018, 0.13, 8));
-    const stemMat = trackMaterial(new MeshBasicMaterial({ color: 0xf8fafc }));
-    const headGeo = trackGeometry(new SphereGeometry(0.068, 16, 12));
-    const anchorGeo = trackGeometry(new SphereGeometry(0.036, 12, 8));
-    const ringGeo = trackGeometry(new RingGeometry(0.095, 0.145, 28));
-    ringGeo.rotateX(-Math.PI / 2);
+    // Shared geometries/stem material for dynamic 1..4 city pins
+    pinStemGeo = trackGeometry(new CylinderGeometry(0.018, 0.018, 0.13, 8));
+    pinStemMat = trackMaterial(new MeshBasicMaterial({ color: 0xf8fafc }));
+    pinHeadGeo = trackGeometry(new SphereGeometry(0.068, 16, 12));
+    pinAnchorGeo = trackGeometry(new SphereGeometry(0.036, 12, 8));
+    pinRingGeo = trackGeometry(new RingGeometry(0.095, 0.145, 28));
+    pinRingGeo.rotateX(-Math.PI / 2);
 
-    const outward = new Vector3();
-    for (const city of CITIES) {
-      const p = latLonToSpherePoint(city.lat, city.lon, EARTH_RADIUS * 1.015);
-      const pinGroup = new Group();
-      pinGroup.position.set(p.x, p.y, p.z);
-      outward.set(p.x, p.y, p.z).normalize();
-      pinGroup.quaternion.setFromUnitVectors(UP_AXIS, outward);
-
-      const accent = CITY_ACCENTS[city.id];
-      const accentMat = trackMaterial(new MeshBasicMaterial({ color: accent }));
-
-      const anchor = new Mesh(anchorGeo, accentMat);
-      pinGroup.add(anchor);
-
-      const stem = new Mesh(stemGeo, stemMat);
-      stem.position.set(0, 0.065, 0);
-      pinGroup.add(stem);
-
-      const head = new Mesh(headGeo, accentMat);
-      head.position.set(0, 0.145, 0);
-      pinGroup.add(head);
-
-      const highlightMat = trackMaterial(
-        new MeshBasicMaterial({
-          color: accent,
-          side: DoubleSide,
-          transparent: true,
-          opacity: 0.9,
-          depthWrite: false,
-        }),
-      );
-      const highlightRing = new Mesh(ringGeo, highlightMat);
-      highlightRing.position.set(0, 0.02, 0);
-      highlightRing.visible = false;
-      pinGroup.add(highlightRing);
-
-      spinGroup.add(pinGroup);
-      cityPins.set(city.id, {
-        cityId: city.id,
-        lonDeg: city.lon,
-        highlightRing,
-        highlightMat,
-      });
-    }
+    dynamicPinsGroup = new Group();
+    dynamicPinsGroup.name = 'dynamic-city-pins';
+    spinGroup.add(dynamicPinsGroup);
 
     applySunAndEarthPosition();
     prevEarthPos.copy(earthPosVec);
@@ -918,6 +1126,7 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
       if (containerEl) {
         this.dispose();
       }
+      mountGeneration += 1;
       disposed = false;
       contextLost = false;
       containerEl = container;
@@ -972,7 +1181,6 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
         resizeObserver.observe(container);
       }
 
-      lastFrameMs = 0;
       rafId = requestAnimationFrame(tick);
     },
 
@@ -984,10 +1192,48 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
       const nowMs = performance.now();
       reducedMotion = state.reducedMotion;
       selectedCity = state.selectedCity;
+      currentGlobeStyle = state.globeStyle;
+
+      // Lazy-load NASA WebP textures only after mount when satellite style is requested
+      if (currentGlobeStyle === 'satellite') {
+        maybeLoadSatelliteTextures();
+      }
+      applyEarthMaterial();
 
       // Update orbital position & Sun direction
+      const prevUtcHours = currentUtcHours;
+      currentUtcHours = state.utcHours;
       currentEclipticLonDeg = astronomy.eclipticLonDeg;
       applySunAndEarthPosition();
+
+      // Sync Earth spin to live UTC clock (120ms lerp on discrete UTC jumps, instant on first sync / reducedMotion / continuous scrub)
+      if (spinGroup) {
+        const targetSpin = getUtcSpinRad(currentEclipticLonDeg, currentUtcHours);
+        const rawDeltaUtc = Math.abs(currentUtcHours - prevUtcHours);
+        const deltaUtc = Math.min(rawDeltaUtc, 24 - rawDeltaUtc);
+        if (!hasReceivedState || reducedMotion) {
+          spinTransition = null;
+          spinGroup.rotation.y = targetSpin;
+        } else if (deltaUtc >= DISCRETE_UTC_JUMP_HOURS) {
+          spinTransition = {
+            fromRad: spinGroup.rotation.y,
+            toRad: targetSpin,
+            startMs: nowMs,
+            durationMs: UTC_SPIN_TRANSITION_MS,
+          };
+        } else if (deltaUtc > 1e-6) {
+          spinTransition = null;
+          spinGroup.rotation.y = targetSpin;
+        } else if (spinTransition) {
+          spinTransition.toRad = targetSpin;
+        } else {
+          spinGroup.rotation.y = targetSpin;
+        }
+      }
+
+      // Sync dynamic 1..4 pinned city markers without leaking materials
+      latestCities = astronomy.cities.map((c) => c.city);
+      syncCityPins(latestCities);
 
       // Update tilt angle with 350ms ease-out transition (instant when reducedMotion or first update)
       const desiredTiltRad = state.tiltDeg * DEG_TO_RAD;
@@ -1041,25 +1287,31 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
     },
 
     focusCity(cityId: CityId): void {
-      if (disposed || contextLost || !spinGroup) {
+      if (disposed || contextLost) {
         return;
       }
-      const entry = cityPins.get(cityId);
-      if (!entry) {
+      const city = latestCities.find((c) => c.id === cityId) ?? getCityById(cityId);
+      if (!city) {
         return;
       }
       selectedCity = cityId;
-      const targetSpin = getTargetSpinForCity(entry.lonDeg, currentEclipticLonDeg);
-      if (reducedMotion) {
-        spinTransition = null;
-        spinGroup.rotation.y = targetSpin;
-      } else {
-        spinTransition = {
-          fromRad: spinGroup.rotation.y,
-          toRad: targetSpin,
-          startMs: performance.now(),
-          durationMs: CITY_FOCUS_MS,
-        };
+      if (currentCameraMode === 'earth') {
+        isUserDragging = false;
+        dampingUntilMs = 0;
+        const targetAz = getCityFocusCameraAzimuthOffset(city.lon, currentUtcHours);
+        if (reducedMotion) {
+          azimuthTransition = null;
+          userAzimuthOffsetRad = targetAz;
+          applySunRelativeCamera();
+          syncSunLeftAligned();
+        } else {
+          azimuthTransition = {
+            fromRad: userAzimuthOffsetRad,
+            toRad: targetAz,
+            startMs: performance.now(),
+            durationMs: CITY_FOCUS_MS,
+          };
+        }
       }
       updateCityHighlightRings(performance.now());
     },
@@ -1069,6 +1321,7 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
         return;
       }
       disposed = true;
+      mountGeneration += 1;
 
       if (rafId !== 0) {
         cancelAnimationFrame(rafId);
@@ -1103,6 +1356,17 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
         renderer = null;
       }
 
+      clearDynamicPins();
+
+      satelliteEarthMat?.dispose();
+      satelliteEarthMat = null;
+
+      loadedDayTex?.dispose();
+      loadedDayTex = null;
+
+      loadedNightTex?.dispose();
+      loadedNightTex = null;
+
       for (const geo of disposableGeometries) {
         geo.dispose();
       }
@@ -1118,23 +1382,36 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
       }
       disposableTextures.length = 0;
 
-      cityPins.clear();
+      latestCities = [];
       scene = null;
       camera = null;
       orbitPropsGroup = null;
+      sunGroup = null;
       earthOrbitGroup = null;
       tiltGroup = null;
       spinGroup = null;
+      dynamicPinsGroup = null;
+      earthMesh = null;
+      stylizedEarthMat = null;
       climateMesh = null;
       sunLight = null;
       tiltArcLine = null;
       tiltArcAttr = null;
+      pinStemGeo = null;
+      pinStemMat = null;
+      pinHeadGeo = null;
+      pinAnchorGeo = null;
+      pinRingGeo = null;
       baseTexture = null;
       climateTexture = null;
       climateCanvas = null;
       containerEl = null;
-      lastFrameMs = 0;
+      currentGlobeStyle = 'stylized';
+      satelliteTexturesLoaded = false;
+      satelliteLoadInFlight = false;
+      satelliteLoadFailed = false;
       currentEclipticLonDeg = 270;
+      currentUtcHours = 2;
       prevEclipticLonRad = 270 * DEG_TO_RAD;
       prevEarthPos.set(0, 0, 0);
       earthPosVec.set(0, 0, 0);
@@ -1147,12 +1424,14 @@ export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): Ea
       userDistance = EARTH_DEFAULT_DISTANCE;
       userElevationRad = EARTH_DEFAULT_ELEVATION_RAD;
       userAzimuthOffsetRad = 0;
+      lastSunLeftAligned = null;
       isUserDragging = false;
       isApplyingCamera = false;
       dampingUntilMs = 0;
       hasReceivedState = false;
       tiltTransition = null;
       spinTransition = null;
+      azimuthTransition = null;
       cameraTransition = null;
     },
   };

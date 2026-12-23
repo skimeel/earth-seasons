@@ -1,5 +1,5 @@
 import type { AppStore } from '../engine/store';
-import type { BandId, CameraMode, RenderMode, SnapMarker, TiltAngle } from '../types';
+import type { BandId, CameraMode, GlobeStyle, RenderMode, SnapMarker, TiltAngle } from '../types';
 import type { UiComponent } from './scrubber';
 
 export type { UiComponent } from './scrubber';
@@ -91,6 +91,42 @@ export function mountControls(containers: ControlsContainers, store: AppStore): 
   };
   climateToggle.addEventListener('click', onClimateToggle);
 
+  const styleGroup = document.createElement('div');
+  styleGroup.className = 'controls__globe-style';
+  styleGroup.setAttribute('role', 'group');
+  styleGroup.setAttribute('aria-label', 'Globe style');
+
+  const btnStylized = document.createElement('button');
+  btnStylized.type = 'button';
+  btnStylized.className = 'controls__mode-btn';
+  btnStylized.setAttribute('data-globe-style', 'stylized');
+  btnStylized.setAttribute('aria-pressed', 'false');
+  btnStylized.textContent = 'Stylized';
+
+  const btnSatellite = document.createElement('button');
+  btnSatellite.type = 'button';
+  btnSatellite.className = 'controls__mode-btn';
+  btnSatellite.setAttribute('data-globe-style', 'satellite');
+  btnSatellite.setAttribute('aria-pressed', 'true');
+  btnSatellite.textContent = 'Satellite';
+
+  const onStylizedClick = () => {
+    if (store.getState().renderMode !== '3d') {
+      return;
+    }
+    store.setGlobeStyle('stylized');
+  };
+  const onSatelliteClick = () => {
+    if (store.getState().renderMode !== '3d') {
+      return;
+    }
+    store.setGlobeStyle('satellite');
+  };
+  btnStylized.addEventListener('click', onStylizedClick);
+  btnSatellite.addEventListener('click', onSatelliteClick);
+
+  styleGroup.append(btnStylized, btnSatellite);
+
   const renderGroup = document.createElement('div');
   renderGroup.className = 'controls__render-mode';
   renderGroup.setAttribute('role', 'group');
@@ -121,7 +157,7 @@ export function mountControls(containers: ControlsContainers, store: AppStore): 
   btn3d.addEventListener('click', on3dClick);
 
   renderGroup.append(btn2d, btn3d);
-  topRoot.append(tiltGroup, climateToggle, renderGroup);
+  topRoot.append(tiltGroup, climateToggle, styleGroup, renderGroup);
   topBar.replaceChildren(topRoot);
 
   // Stage HUD
@@ -186,6 +222,7 @@ export function mountControls(containers: ControlsContainers, store: AppStore): 
   let prevSnapId: SnapMarker['id'] | null = null;
   let prevCameraMode: CameraMode | null = null;
   let prevRenderMode: RenderMode | null = null;
+  let prevGlobeStyle: GlobeStyle | null = null;
 
   return {
     update(state, astronomy) {
@@ -199,8 +236,18 @@ export function mountControls(containers: ControlsContainers, store: AppStore): 
       climateToggle.setAttribute('aria-pressed', String(state.showClimateBands));
       climateToggle.setAttribute('data-active', String(state.showClimateBands));
 
-      btn2d.setAttribute('aria-pressed', String(state.renderMode === '2d'));
-      btn3d.setAttribute('aria-pressed', String(state.renderMode === '3d'));
+      const is2d = state.renderMode === '2d';
+      styleGroup.setAttribute('data-disabled-2d', String(is2d));
+      styleGroup.title = is2d ? 'Satellite view requires 3D' : '';
+      btnStylized.disabled = is2d;
+      btnSatellite.disabled = is2d;
+      btnStylized.setAttribute('aria-pressed', String(state.globeStyle === 'stylized'));
+      btnSatellite.setAttribute('aria-pressed', String(state.globeStyle === 'satellite'));
+      btnStylized.title = is2d ? 'Satellite view requires 3D' : 'Show stylized globe';
+      btnSatellite.title = is2d ? 'Satellite view requires 3D' : 'Show NASA satellite imagery';
+
+      btn2d.setAttribute('aria-pressed', String(is2d));
+      btn3d.setAttribute('aria-pressed', String(!is2d));
       btn3d.disabled = !state.webglAvailable;
       btn3d.title = state.webglAvailable ? 'Switch to 3D globe' : '3D view requires WebGL';
 
@@ -230,6 +277,7 @@ export function mountControls(containers: ControlsContainers, store: AppStore): 
         prevSnapId = currentSnapId;
         prevCameraMode = state.cameraMode;
         prevRenderMode = state.renderMode;
+        prevGlobeStyle = state.globeStyle;
         return;
       }
 
@@ -256,6 +304,10 @@ export function mountControls(containers: ControlsContainers, store: AppStore): 
         announcements.push(`Renderer set to ${state.renderMode === '3d' ? '3D' : '2D'}`);
         prevRenderMode = state.renderMode;
       }
+      if (state.globeStyle !== prevGlobeStyle) {
+        announcements.push(`Globe style set to ${state.globeStyle === 'satellite' ? 'Satellite' : 'Stylized'}`);
+        prevGlobeStyle = state.globeStyle;
+      }
 
       if (announcements.length > 0) {
         liveRegion.textContent = announcements.join('. ');
@@ -272,6 +324,8 @@ export function mountControls(containers: ControlsContainers, store: AppStore): 
       tiltHandlers.clear();
       tiltKeyHandlers.clear();
       climateToggle.removeEventListener('click', onClimateToggle);
+      btnStylized.removeEventListener('click', onStylizedClick);
+      btnSatellite.removeEventListener('click', onSatelliteClick);
       btn2d.removeEventListener('click', on2dClick);
       btn3d.removeEventListener('click', on3dClick);
       topBar.replaceChildren();

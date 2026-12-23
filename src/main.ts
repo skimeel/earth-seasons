@@ -1,3 +1,4 @@
+import { DEFAULT_PINNED_CITY_IDS, getCityById } from './data/worldCities';
 import { computeAstronomy } from './engine/astronomy';
 import {
   type CapabilitySnapshot,
@@ -7,15 +8,24 @@ import {
 import { type AppStore, createStore } from './engine/store';
 import { createSvg2dRenderer } from './renderers/svg2d';
 import type { EarthRenderer } from './renderers/types';
-import type { AppState, AstronomySnapshot } from './types';
+import type { AppState, AstronomySnapshot, CityConfig } from './types';
 import { mountCityPanel } from './ui/cityPanel';
+import { mountCitySearch } from './ui/citySearch';
 import { mountControls } from './ui/controls';
 import { mountMinimap } from './ui/minimap';
 import { mountScrubber } from './ui/scrubber';
+import { mountTimeControl } from './ui/timeControl';
 import { mountWhyDrawer } from './ui/whyDrawer';
 
+const LIVE_CLOCK_INTERVAL_MS = 30_000;
+
+export interface Renderer3dFactoryOptions {
+  onContextLost?: () => void;
+  onSunLeftAlignedChange?: (aligned: boolean) => void;
+}
+
 export interface BootDeps {
-  load3dRenderer?: () => Promise<(opts: { onContextLost?: () => void }) => EarthRenderer>;
+  load3dRenderer?: () => Promise<(opts: Renderer3dFactoryOptions) => EarthRenderer>;
   capabilities?: CapabilitySnapshot;
 }
 
@@ -39,11 +49,14 @@ export function bootApp(
   const stageEl = requireElement<HTMLElement>(root, '#stage');
   const stage2dEl = requireElement<HTMLElement>(root, '#stage-2d');
   const stage3dEl = requireElement<HTMLElement>(root, '#stage-3d');
+  const stage3dRaysEl = root.querySelector<SVGElement>('#stage-3d-rays');
   const stageHudEl = requireElement<HTMLElement>(root, '#stage-hud');
   const bandLegendEl = requireElement<HTMLElement>(root, '#band-legend');
   const minimapSlotEl = requireElement<HTMLElement>(root, '#minimap-slot');
+  const citySearchSlotEl = root.querySelector<HTMLElement>('#city-search-slot');
   const cityPanelEl = requireElement<HTMLElement>(root, '#city-panel');
   const scrubberSlotEl = requireElement<HTMLElement>(root, '#scrubber-slot');
+  const timeControlSlotEl = root.querySelector<HTMLElement>('#time-control-slot');
   const whyDrawerSlotEl = requireElement<HTMLElement>(root, '#why-drawer-slot');
   const liveRegionEl = requireElement<HTMLElement>(root, '#live-region');
 
@@ -58,12 +71,14 @@ export function bootApp(
 
   let disposed = false;
   let renderer3d: EarthRenderer | null = null;
-  let renderer3dFactory: ((opts: { onContextLost?: () => void }) => EarthRenderer) | null = null;
+  let renderer3dFactory: ((opts: Renderer3dFactoryOptions) => EarthRenderer) | null = null;
   let is3dActive = false;
+  let sunLeftAligned = true;
   let loadInFlight = false;
   let isTicking = false;
   let rafId: number | null = null;
   let lastFrameMs: number | null = null;
+  let liveClockTimerId: ReturnType<typeof window.setInterval> | null = null;
 
   const svg2dRenderer = createSvg2dRenderer();
   svg2dRenderer.mount(stage2dEl);
@@ -74,19 +89,55 @@ export function bootApp(
 
   let cachedDay = Number.NaN;
   let cachedTilt = Number.NaN;
+  let cachedUtcHours = Number.NaN;
+  let cachedPinnedKey = '';
+  let cachedPinnedCities: CityConfig[] = [];
   let cachedAstronomy: AstronomySnapshot | null = null;
 
+  function resolvePinnedCities(ids: readonly string[]): CityConfig[] {
+    const resolved: CityConfig[] = [];
+    for (const id of ids) {
+      const city = getCityById(id);
+      if (city) {
+        resolved.push(city);
+      }
+    }
+    if (resolved.length > 0) {
+      return resolved;
+    }
+    for (const id of DEFAULT_PINNED_CITY_IDS) {
+      const city = getCityById(id);
+      if (city) {
+        resolved.push(city);
+      }
+    }
+    return resolved;
+  }
+
   function getAstronomy(state: AppState): AstronomySnapshot {
+    const pinnedKey = state.pinnedCityIds.join(',');
     if (
       cachedAstronomy &&
       state.dayOfYear === cachedDay &&
-      state.tiltDeg === cachedTilt
+      state.tiltDeg === cachedTilt &&
+      state.utcHours === cachedUtcHours &&
+      pinnedKey === cachedPinnedKey
     ) {
       return cachedAstronomy;
     }
+    if (pinnedKey !== cachedPinnedKey) {
+      cachedPinnedKey = pinnedKey;
+      cachedPinnedCities = resolvePinnedCities(state.pinnedCityIds);
+    }
     cachedDay = state.dayOfYear;
     cachedTilt = state.tiltDeg;
-    cachedAstronomy = computeAstronomy(state.dayOfYear, state.tiltDeg);
+    cachedUtcHours = state.utcHours;
+    cachedAstronomy = computeAstronomy(
+      state.dayOfYear,
+      state.tiltDeg,
+      state.utcHours,
+      cachedPinnedCities,
+    );
     return cachedAstronomy;
   }
 
@@ -100,20 +151,28 @@ export function bootApp(
     store,
   );
   const minimapUi = mountMinimap(minimapSlotEl, store);
+  const citySearchUi = citySearchSlotEl ? mountCitySearch(citySearchSlotEl, store) : null;
   const cityPanelUi = mountCityPanel(cityPanelEl, store, (cityId) => {
     getActiveRenderer().focusCity(cityId);
   });
   const scrubberUi = mountScrubber(scrubberSlotEl, store);
+  const timeControlUi = timeControlSlotEl ? mountTimeControl(timeControlSlotEl, store) : null;
   const whyDrawerUi = mountWhyDrawer(whyDrawerSlotEl, whyTriggerEl, store);
 
   function syncStageLayers(cameraMode: AppState['cameraMode']): void {
+    const showSunRays = is3dActive && cameraMode === 'earth' && sunLeftAligned;
     stageEl.classList.toggle('stage-3d-ready', is3dActive);
     stage2dEl.classList.toggle('stage-layer--hidden', is3dActive);
     stageEl.classList.toggle('stage-orbit-view', is3dActive && cameraMode === 'orbit');
+    stageEl.classList.toggle('stage-sun-rays-hidden', !showSunRays);
+    if (stage3dRaysEl) {
+      stage3dRaysEl.setAttribute('data-visible', String(showSunRays));
+    }
   }
 
   function teardown3d(): void {
     is3dActive = false;
+    sunLeftAligned = true;
     syncStageLayers(store.getState().cameraMode);
     if (renderer3d) {
       renderer3d.dispose();
@@ -132,7 +191,7 @@ export function bootApp(
   }
 
   function activate3dWithFactory(
-    factory: (opts: { onContextLost?: () => void }) => EarthRenderer,
+    factory: (opts: Renderer3dFactoryOptions) => EarthRenderer,
   ): void {
     if (disposed) {
       return;
@@ -145,7 +204,18 @@ export function bootApp(
     let instance = renderer3d;
     if (!instance) {
       try {
-        instance = factory({ onContextLost: handleWebglFailure });
+        instance = factory({
+          onContextLost: handleWebglFailure,
+          onSunLeftAlignedChange: (aligned) => {
+            if (disposed) {
+              return;
+            }
+            sunLeftAligned = aligned;
+            if (is3dActive) {
+              syncStageLayers(store.getState().cameraMode);
+            }
+          },
+        });
         instance.mount(stage3dEl);
         if (disposed || !store.getState().webglAvailable || store.getState().renderMode !== '3d') {
           try {
@@ -276,12 +346,35 @@ export function bootApp(
     }
   }
 
+  function stopLiveClockTimer(): void {
+    if (liveClockTimerId !== null) {
+      window.clearInterval(liveClockTimerId);
+      liveClockTimerId = null;
+    }
+  }
+
+  function syncLiveClockTimer(state: AppState): void {
+    if (!disposed && state.liveClock) {
+      if (liveClockTimerId === null) {
+        liveClockTimerId = window.setInterval(() => {
+          if (!disposed) {
+            store.syncLiveClockTick();
+          }
+        }, LIVE_CLOCK_INTERVAL_MS);
+      }
+    } else {
+      stopLiveClockTimer();
+    }
+  }
+
   function renderAll(state: AppState): void {
     const astronomy = getAstronomy(state);
     controlsUi.update(state, astronomy);
     minimapUi.update(state, astronomy);
+    citySearchUi?.update(state, astronomy);
     cityPanelUi.update(state, astronomy);
     scrubberUi.update(state, astronomy);
+    timeControlUi?.update(state, astronomy);
     whyDrawerUi.update(state, astronomy);
 
     if (state.renderMode === '2d' || !state.webglAvailable) {
@@ -297,6 +390,7 @@ export function bootApp(
     }
 
     syncPlaybackLoop(state);
+    syncLiveClockTimer(state);
   }
 
   const initialState = store.getState();
@@ -322,14 +416,17 @@ export function bootApp(
     }
     disposed = true;
     stopPlaybackLoop();
+    stopLiveClockTimer();
     stopWatchingReducedMotion();
     unsubscribe();
     teardown3d();
     svg2dRenderer.dispose();
     controlsUi.dispose();
     minimapUi.dispose();
+    citySearchUi?.dispose();
     cityPanelUi.dispose();
     scrubberUi.dispose();
+    timeControlUi?.dispose();
     whyDrawerUi.dispose();
   }
 

@@ -101,15 +101,18 @@ export function mountWhyDrawer(
 
   body.append(
     createSection('User goal', [
-      'Correct the distance-versus-tilt misconception in under 10 seconds with hands-on "Break the tilt" experiments and opposite-hemisphere comparison across Melbourne, London, and Jakarta.',
+      'Correct the distance-versus-tilt misconception in under 10 seconds with hands-on "Break the tilt" experiments and live daylight comparison across up to 4 cities worldwide.',
     ]),
-    createSection('V1 scope trade-offs', [
-      'Built: 3D tilted Earth with a synced orbital minimap, Jan to Dec scrubber with solstice and equinox snaps, dynamic climate bands, three contrasting cities, 0°, 23.5°, and 45° tilt toggle, and a 2D SVG fallback.',
-      'Cut on purpose: custom city search, photorealistic textures, live hourly timezones, and backend analytics.',
+    createSection('V2 scope trade-offs', [
+      'Built: 3D tilted Earth with lazy WebP satellite day and night maps, Stylized vs Satellite toggle, synced orbital minimap, Jan to Dec scrubber with solstice and equinox snaps, 00:00 to 24:00 UTC time control with Live now mode, offline 300-city search catalog, zero-byte built-in Intl IANA clocks, dynamic climate bands, 0°, 23.5°, and 45° tilt toggle, and an instant 2D SVG fallback.',
+      'Cut on purpose: live geocoding APIs, cloud-cover feeds, accounts, and backend analytics.',
     ]),
     createSection('Performance budget', [
-      'Target <= 35 KB gzipped initial 2D shell, <= 200 KB gzipped total JS with lazy Three.js loading, zero external image downloads, and under 1.5s 4G LCP.',
+      '<= 35 KB gzipped instant 2D shell, <= 215 KB gzipped total JS with lazy Three.js and the offline 300-city catalog (plus zero-byte built-in Intl timezone clocks), and <= 320 KB raw lazy WebP textures skipped automatically in 2D and reduced-motion modes.',
       'Uses a geometric daylight model that omits atmospheric refraction so 0° tilt and equinoxes align cleanly at 12h 00m. Falls back automatically to 2D on WebGL failure or reduced motion.',
+    ]),
+    createSection('Imagery attribution', [
+      'Satellite day and night textures use public-domain NASA Visible Earth Blue Marble and NASA Earth Observatory Black Marble imagery.',
     ]),
   );
 

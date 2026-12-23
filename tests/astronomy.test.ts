@@ -1,14 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import {
   computeAstronomy,
+  DEFAULT_UTC_HOURS,
+  formatCityLocalTime,
   formatDaylight,
   formatDayOfYear,
+  formatUtcHours,
   getClimateBands,
   getDaylightHours,
+  getDaylightPhase,
   getEclipticLongitudeDeg,
+  getLiveSolarElevationDeg,
   getNoonSunAngleDeg,
+  getSolarDeclinationDeg,
+  normalizeUtcHours,
   SNAP_MARKERS,
 } from '../src/engine/astronomy';
+import { getCityById } from '../src/data/worldCities';
 
 describe('astronomy engine', () => {
   it('aligns all four hemisphere-neutral snap markers to 0, 90, 180, 270 deg', () => {
@@ -144,5 +152,84 @@ describe('astronomy engine', () => {
     const decSolstice = computeAstronomy(354.44, 45);
     expect(decSolstice.takeaway).toContain('polar night');
     expect(decSolstice.takeaway).toContain('18h');
+  });
+
+  it('normalizes and formats UTC hours cleanly across wrap boundaries (Review Focus #1)', () => {
+    expect(DEFAULT_UTC_HOURS).toBe(2.0);
+    expect(normalizeUtcHours(-0.25)).toBeCloseTo(23.75, 8);
+    expect(normalizeUtcHours(24.5)).toBeCloseTo(0.5, 8);
+    expect(normalizeUtcHours(24)).toBe(0);
+    expect(normalizeUtcHours(0)).toBe(0);
+    expect(normalizeUtcHours(Number.NaN)).toBe(0);
+    expect(formatUtcHours(2.0)).toBe('02:00 UTC');
+    expect(formatUtcHours(23.75)).toBe('23:45 UTC');
+    expect(formatUtcHours(23.999)).toBe('00:00 UTC');
+    expect(formatUtcHours(-0.5)).toBe('23:30 UTC');
+  });
+
+  it('formats seasonal DST local times accurately and falls back cleanly on invalid timezone', () => {
+    const melbDec = formatCityLocalTime(354.44, 2, 'Australia/Melbourne');
+    expect(melbDec.time).toBe('13:00');
+    expect(melbDec.tzShort).toMatch(/^(AEDT|GMT\+11)$/);
+
+    const melbJun = formatCityLocalTime(171.08, 2, 'Australia/Melbourne');
+    expect(melbJun.time).toBe('12:00');
+    expect(melbJun.tzShort).toMatch(/^(AEST|GMT\+10)$/);
+
+    const londonDec = formatCityLocalTime(354.44, 12, 'Europe/London');
+    expect(londonDec.time).toBe('12:00');
+    expect(londonDec.tzShort).toBe('GMT');
+
+    const londonJun = formatCityLocalTime(171.08, 12, 'Europe/London');
+    expect(londonJun.time).toBe('13:00');
+    expect(londonJun.tzShort).toMatch(/^(BST|GMT\+1)$/);
+
+    const midnight = formatCityLocalTime(354.44, 0, 'UTC');
+    expect(midnight.time).toBe('00:00');
+
+    const fallback = formatCityLocalTime(354.44, 2, 'Invalid/Zone');
+    expect(fallback.time).toBe('02:00');
+    expect(fallback.tzShort).toMatch(/^UTC/);
+  });
+
+  it('computes live solar elevation and daylight phase at Dec 21, 02:00 UTC', () => {
+    const dec = getSolarDeclinationDeg(354.44, 23.5);
+    const melbAlt = getLiveSolarElevationDeg(-37.81, 144.96, dec, 2);
+    const jakartaAlt = getLiveSolarElevationDeg(-6.21, 106.85, dec, 2);
+    const londonAlt = getLiveSolarElevationDeg(51.51, -0.13, dec, 2);
+
+    expect(melbAlt).toBeGreaterThan(65);
+    expect(getDaylightPhase(melbAlt)).toBe('day');
+    expect(jakartaAlt).toBeGreaterThan(35);
+    expect(getDaylightPhase(jakartaAlt)).toBe('day');
+    expect(londonAlt).toBeLessThan(-40);
+    expect(getDaylightPhase(londonAlt)).toBe('night');
+    expect(getDaylightPhase(-3)).toBe('twilight');
+  });
+
+  it('assigns hemisphere-aware tropical seasons and equatorial labels for custom cities', () => {
+    const bangkok = getCityById('bangkok')!;
+    const singapore = getCityById('singapore')!;
+    const jakarta = getCityById('jakarta')!;
+    const customCities = [bangkok, singapore, jakarta];
+
+    const jun = computeAstronomy(171.08, 23.5, 2, customCities);
+    const dec = computeAstronomy(354.44, 23.5, 2, customCities);
+
+    expect(jun.utcHours).toBe(2);
+    expect(jun.utcFormatted).toBe('02:00 UTC');
+
+    expect(jun.cities.find((c) => c.city.id === 'bangkok')?.seasonLabel).toBe('Wet season');
+    expect(dec.cities.find((c) => c.city.id === 'bangkok')?.seasonLabel).toBe('Dry season');
+
+    expect(jun.cities.find((c) => c.city.id === 'jakarta')?.seasonLabel).toBe('Dry season');
+    expect(dec.cities.find((c) => c.city.id === 'jakarta')?.seasonLabel).toBe('Wet season');
+
+    expect(jun.cities.find((c) => c.city.id === 'singapore')?.seasonLabel).toBe('Equatorial');
+    expect(dec.cities.find((c) => c.city.id === 'singapore')?.seasonLabel).toBe('Equatorial');
+
+    // Stage takeaway should not name Melbourne or London when they are not in the pinned subset
+    expect(dec.takeaway).not.toContain('Melbourne');
+    expect(dec.takeaway).not.toContain('London');
   });
 });

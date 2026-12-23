@@ -7,10 +7,10 @@ function makeShellRoot(): HTMLElement {
   root.innerHTML = `
     <header><div id="top-controls"></div><button id="why-trigger" type="button">Why I built this</button></header>
     <main>
-      <section id="stage"><div id="stage-2d"></div><div id="stage-3d"></div><div id="stage-hud"></div><div id="band-legend"></div></section>
-      <aside><div id="minimap-slot"></div><div id="city-panel"></div></aside>
+      <section id="stage"><div id="stage-2d"></div><div id="stage-3d"></div><svg id="stage-3d-rays"></svg><div id="stage-hud"></div><div id="band-legend"></div></section>
+      <aside><div id="minimap-slot"></div><div id="city-search-slot"></div><div id="city-panel"></div></aside>
     </main>
-    <footer id="scrubber-slot"></footer>
+    <footer><div id="scrubber-slot"></div><div id="time-control-slot"></div></footer>
     <div id="why-drawer-slot"></div>
     <div id="live-region" aria-live="polite"></div>
   `;
@@ -371,5 +371,145 @@ describe('progressive 2D-to-3D boot controller', () => {
     expect(app.store.getState().renderMode).toBe('2d');
     expect(root.querySelector('#stage')?.classList.contains('stage-3d-ready')).toBe(false);
     app.dispose();
+  });
+
+  it('sets up a 30s interval when liveClock is active and clears it cleanly on pause or dispose', () => {
+    vi.useFakeTimers();
+    try {
+      const root = makeShellRoot();
+      const app = bootApp(root, {
+        load3dRenderer: vi.fn(),
+        capabilities: { webglAvailable: false, reducedMotion: false, initialRenderMode: '2d' },
+      });
+      const tickSpy = vi.spyOn(app.store, 'syncLiveClockTick');
+
+      expect(tickSpy).not.toHaveBeenCalled();
+      app.store.setLiveClock(true, new Date(Date.UTC(2025, 11, 21, 2, 0, 0)));
+
+      vi.advanceTimersByTime(29_999);
+      expect(tickSpy).toHaveBeenCalledTimes(0);
+
+      vi.advanceTimersByTime(1);
+      expect(tickSpy).toHaveBeenCalledTimes(1);
+
+      vi.advanceTimersByTime(30_000);
+      expect(tickSpy).toHaveBeenCalledTimes(2);
+
+      // Disabling liveClock clears interval
+      app.store.setLiveClock(false);
+      vi.advanceTimersByTime(60_000);
+      expect(tickSpy).toHaveBeenCalledTimes(2);
+
+      // Re-enabling and disposing clears interval
+      app.store.setLiveClock(true, new Date(Date.UTC(2025, 11, 21, 3, 0, 0)));
+      app.dispose();
+      vi.advanceTimersByTime(60_000);
+      expect(tickSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('updates astronomy snapshot when utcHours or pinnedCityIds changes', async () => {
+    const mock3d: EarthRenderer = { mount: vi.fn(), update: vi.fn(), focusCity: vi.fn(), dispose: vi.fn() };
+    const load3dRenderer = vi.fn(async () => () => mock3d);
+    const root = makeShellRoot();
+    const app = bootApp(root, {
+      load3dRenderer,
+      capabilities: { webglAvailable: true, reducedMotion: false, initialRenderMode: '3d' },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    app.store.setUtcHours(14);
+    const [, afterUtcAstro] = (mock3d.update as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+    expect(afterUtcAstro.utcHours).toBe(14);
+    expect(root.querySelector('[data-utc-readout]')?.textContent).toBe('14:00 UTC');
+
+    app.store.addPinnedCity('tokyo');
+    const [, afterPinAstro] = (mock3d.update as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+    expect(afterPinAstro.cities.map((c: { city: { id: string } }) => c.city.id)).toEqual([
+      'melbourne',
+      'london',
+      'jakarta',
+      'tokyo',
+    ]);
+    expect(root.querySelectorAll('[data-city-card]').length).toBe(4);
+    app.dispose();
+  });
+
+  it('syncs #stage-3d-rays visibility with 3D earth sun-left alignment, orbit mode, and 2D mode', async () => {
+    let onAligned: ((aligned: boolean) => void) | undefined;
+    const mock3d: EarthRenderer = { mount: vi.fn(), update: vi.fn(), focusCity: vi.fn(), dispose: vi.fn() };
+    const load3dRenderer = vi.fn(
+      async () =>
+        (opts: { onContextLost?: () => void; onSunLeftAlignedChange?: (aligned: boolean) => void }) => {
+          onAligned = opts.onSunLeftAlignedChange;
+          return mock3d;
+        },
+    );
+
+    const root = makeShellRoot();
+    const app = bootApp(root, {
+      load3dRenderer,
+      capabilities: { webglAvailable: true, reducedMotion: false, initialRenderMode: '3d' },
+    });
+    const stage = root.querySelector('#stage')!;
+    const rays = root.querySelector('#stage-3d-rays')!;
+
+    // Before 3D mounts (showing 2D fallback), rays are hidden
+    expect(stage.classList.contains('stage-sun-rays-hidden')).toBe(true);
+    expect(rays.getAttribute('data-visible')).toBe('false');
+
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 3D earth mode + sun-left aligned -> visible
+    onAligned?.(true);
+    expect(stage.classList.contains('stage-3d-ready')).toBe(true);
+    expect(stage.classList.contains('stage-sun-rays-hidden')).toBe(false);
+    expect(rays.getAttribute('data-visible')).toBe('true');
+
+    // Orbiting away or focusing an off-axis city -> hidden
+    onAligned?.(false);
+    expect(stage.classList.contains('stage-sun-rays-hidden')).toBe(true);
+    expect(rays.getAttribute('data-visible')).toBe('false');
+
+    // Orbit camera mode -> hidden even if aligned callback were true
+    onAligned?.(true);
+    app.store.setCameraMode('orbit');
+    expect(stage.classList.contains('stage-orbit-view')).toBe(true);
+    expect(stage.classList.contains('stage-sun-rays-hidden')).toBe(true);
+    expect(rays.getAttribute('data-visible')).toBe('false');
+
+    // Back to earth mode then 2D mode -> hidden immediately in 2D
+    app.store.setCameraMode('earth');
+    expect(stage.classList.contains('stage-sun-rays-hidden')).toBe(false);
+    app.store.setRenderMode('2d');
+    expect(stage.classList.contains('stage-3d-ready')).toBe(false);
+    expect(stage.classList.contains('stage-sun-rays-hidden')).toBe(true);
+    expect(rays.getAttribute('data-visible')).toBe('false');
+
+    app.dispose();
+  });
+
+  it('never downloads 3D or WebP textures when reducedMotion is true', () => {
+    const load3dRenderer = vi.fn();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+      throw new Error('Unexpected fetch during reducedMotion boot');
+    });
+    const root = makeShellRoot();
+    const app = bootApp(root, {
+      load3dRenderer,
+      capabilities: { webglAvailable: true, reducedMotion: true, initialRenderMode: '2d' },
+    });
+    try {
+      expect(load3dRenderer).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(root.querySelector('img[src*="webp"], link[href*="textures"]')).toBeNull();
+    } finally {
+      app.dispose();
+      fetchSpy.mockRestore();
+    }
   });
 });

@@ -1,4 +1,3 @@
-import { CITIES } from '../data/cities';
 import type { AppState, AstronomySnapshot, BandId, CityConfig, CityId } from '../types';
 import type { EarthRenderer } from './types';
 
@@ -16,17 +15,16 @@ const TILT_ARC_RADIUS = 148;
 const TILT_ARC_LABEL_RADIUS = 158;
 const SUN_RAY_YS = [114, 162, 210, 258, 306] as const;
 
-const CITY_ACCENTS: Record<CityId, string> = {
-  melbourne: '#fbbf24',
-  london: '#7dd3fc',
-  jakarta: '#fb923c',
-};
+const PIN_SLOT_FALLBACKS = ['#fbbf24', '#38bdf8', '#fb923c', '#a78bfa'] as const;
 
-const CITY_PILL_WIDTHS: Record<CityId, number> = {
-  melbourne: 74,
-  london: 52,
-  jakarta: 56,
-};
+function pinSlotColor(slotIndex: number): string {
+  const idx = slotIndex % PIN_SLOT_FALLBACKS.length;
+  return `var(--pin-slot-${idx}, ${PIN_SLOT_FALLBACKS[idx]})`;
+}
+
+function computePillWidth(name: string): number {
+  return Math.max(54, Math.ceil(name.length * 7.2 + 16));
+}
 
 let nextInstanceId = 1;
 
@@ -76,10 +74,15 @@ interface BoundaryPairNodes {
 
 interface CityNodes {
   city: CityConfig;
+  slotIndex: number;
+  accent: string;
+  pillWidth: number;
   track: SVGLineElement;
   pinGroup: SVGGElement;
   focusRing: SVGGElement;
+  focusHalo: SVGCircleElement;
   pinDot: SVGCircleElement;
+  centerDot: SVGCircleElement;
   pill: SVGRectElement;
   label: SVGTextElement;
 }
@@ -100,6 +103,8 @@ export function createSvg2dRenderer(): EarthRenderer {
   let earthTiltedGroup: SVGGElement | null = null;
   let climateBandsGroup: SVGGElement | null = null;
   let climateBoundariesGroup: SVGGElement | null = null;
+  let tracksGroupEl: SVGGElement | null = null;
+  let pinsTiltedGroup: SVGGElement | null = null;
   let axisRodGroup: SVGGElement | null = null;
   let northCapGroup: SVGGElement | null = null;
   let southCapGroup: SVGGElement | null = null;
@@ -124,12 +129,169 @@ export function createSvg2dRenderer(): EarthRenderer {
       nodes.pinDot.setAttribute('r', isFocused ? '4.4' : '3.8');
       nodes.pill.setAttribute(
         'stroke',
-        isFocused ? CITY_ACCENTS[cityId] : 'rgba(148, 163, 184, 0.28)',
+        isFocused ? nodes.accent : 'rgba(148, 163, 184, 0.28)',
       );
       nodes.pill.setAttribute('stroke-width', isFocused ? '1.3' : '0.8');
       nodes.track.setAttribute('stroke-opacity', isFocused ? '1' : '0.68');
       nodes.track.setAttribute('stroke-width', isFocused ? '2' : '1.15');
     }
+  }
+
+  function createCityNodes(city: CityConfig, slotIndex: number): CityNodes {
+    const y = latToY(city.lat);
+    const dx = latHalfChord(city.lat);
+    const accent = pinSlotColor(slotIndex);
+    const pillWidth = computePillWidth(city.name);
+
+    const track = createSvgEl('line', {
+      'data-city-track': city.id,
+      x1: (CX - dx).toFixed(2),
+      x2: (CX + dx).toFixed(2),
+      y1: y.toFixed(2),
+      y2: y.toFixed(2),
+      stroke: accent,
+      'stroke-opacity': 0.68,
+      'stroke-width': 1.15,
+    });
+
+    const pinGroup = createSvgEl('g', {
+      'data-city-pin': city.id,
+      'data-slot': String(slotIndex),
+      'data-focused': 'false',
+      'data-hemisphere-side': 'front',
+      opacity: '1',
+      transform: `translate(${CX}, ${y.toFixed(2)}) rotate(0)`,
+    });
+
+    const focusRing = createSvgEl('g', {
+      'data-part': 'focus-ring',
+      display: 'none',
+    });
+    const focusHalo = createSvgEl('circle', {
+      cx: 0,
+      cy: 0,
+      r: 12.5,
+      fill: accent,
+      'fill-opacity': 0.22,
+    });
+    focusRing.appendChild(focusHalo);
+    focusRing.appendChild(
+      createSvgEl('circle', {
+        cx: 0,
+        cy: 0,
+        r: 9,
+        fill: 'none',
+        stroke: '#fef08a',
+        'stroke-width': 1.8,
+      }),
+    );
+    pinGroup.appendChild(focusRing);
+
+    pinGroup.appendChild(
+      createSvgEl('circle', {
+        cx: 0,
+        cy: 0,
+        r: 5.4,
+        fill: '#080d1e',
+        'fill-opacity': 0.9,
+      }),
+    );
+
+    const pinDot = createSvgEl('circle', {
+      cx: 0,
+      cy: 0,
+      r: 3.8,
+      fill: accent,
+    });
+    pinGroup.appendChild(pinDot);
+
+    const centerDot = createSvgEl('circle', {
+      cx: 0,
+      cy: 0,
+      r: 1.3,
+      fill: '#f8fafc',
+    });
+    pinGroup.appendChild(centerDot);
+
+    const pill = createSvgEl('rect', {
+      x: -(pillWidth + 12),
+      y: -9,
+      width: pillWidth,
+      height: 18,
+      rx: 5,
+      fill: 'rgba(8, 13, 30, 0.84)',
+      stroke: 'rgba(148, 163, 184, 0.28)',
+      'stroke-width': 0.8,
+    });
+    pinGroup.appendChild(pill);
+
+    const label = createSvgEl('text', {
+      x: -(pillWidth / 2 + 12),
+      y: 3.6,
+      fill: '#f1f5f9',
+      'font-size': 11,
+      'font-weight': 500,
+      'font-family': 'ui-sans-serif, system-ui, -apple-system, sans-serif',
+      'text-anchor': 'middle',
+    });
+    label.textContent = city.name;
+    pinGroup.appendChild(label);
+
+    return {
+      city,
+      slotIndex,
+      accent,
+      pillWidth,
+      track,
+      pinGroup,
+      focusRing,
+      focusHalo,
+      pinDot,
+      centerDot,
+      pill,
+      label,
+    };
+  }
+
+  function syncCityNodes(cities: readonly CityConfig[]): void {
+    if (!tracksGroupEl || !pinsTiltedGroup) {
+      return;
+    }
+    const nextIds = new Set<CityId>(cities.map((c) => c.id));
+    for (const [id, existing] of cityNodes.entries()) {
+      if (!nextIds.has(id)) {
+        existing.track.remove();
+        existing.pinGroup.remove();
+        cityNodes.delete(id);
+      }
+    }
+
+    const desiredTracks: Element[] = [];
+    const desiredPins: Element[] = [];
+
+    cities.forEach((city, slotIndex) => {
+      const accent = pinSlotColor(slotIndex);
+      let nodes = cityNodes.get(city.id);
+      if (!nodes) {
+        nodes = createCityNodes(city, slotIndex);
+        cityNodes.set(city.id, nodes);
+      } else if (nodes.slotIndex !== slotIndex || nodes.city.name !== city.name) {
+        nodes.city = city;
+        nodes.slotIndex = slotIndex;
+        nodes.accent = accent;
+        nodes.pillWidth = computePillWidth(city.name);
+        nodes.track.setAttribute('stroke', accent);
+        nodes.pinGroup.setAttribute('data-slot', String(slotIndex));
+        nodes.focusHalo.setAttribute('fill', accent);
+        nodes.pill.setAttribute('width', String(nodes.pillWidth));
+        nodes.label.textContent = city.name;
+      }
+      desiredTracks.push(nodes.track);
+      desiredPins.push(nodes.pinGroup);
+    });
+
+    setGroupChildren(tracksGroupEl, desiredTracks);
+    setGroupChildren(pinsTiltedGroup, desiredPins);
   }
 
   function buildDefs(svg: SVGSVGElement): void {
@@ -467,9 +629,12 @@ export function createSvg2dRenderer(): EarthRenderer {
     boundariesGroup.appendChild(equator);
     tilted.appendChild(boundariesGroup);
 
-    // City latitude tracks (inside tilted group so sunlit vs shadowed arc tracks daylight hours)
+    // City latitude tracks (inside tilted group) & unclipped tilted pins overlay (above night shadow)
     const tracksGroup = createSvgEl('g', { 'data-part': 'city-tracks' });
-    const pinsGroup = createSvgEl('g', { 'data-part': 'city-pins' });
+    const pinsGroup = createSvgEl('g', {
+      'data-part': 'city-pins',
+      transform: `rotate(0, ${CX}, ${CY})`,
+    });
 
     bandNodes = new Map<BandId, BandPairNodes>([
       ['tropical', buildBandPair('tropical')],
@@ -538,109 +703,6 @@ export function createSvg2dRenderer(): EarthRenderer {
     ]);
 
     cityNodes = new Map<CityId, CityNodes>();
-    for (const city of CITIES) {
-      const y = latToY(city.lat);
-      const dx = latHalfChord(city.lat);
-      const accent = CITY_ACCENTS[city.id];
-
-      const track = createSvgEl('line', {
-        'data-city-track': city.id,
-        x1: (CX - dx).toFixed(2),
-        x2: (CX + dx).toFixed(2),
-        y1: y.toFixed(2),
-        y2: y.toFixed(2),
-        stroke: accent,
-        'stroke-opacity': 0.68,
-        'stroke-width': 1.15,
-      });
-      tracksGroup.appendChild(track);
-
-      const pinGroup = createSvgEl('g', {
-        'data-city-pin': city.id,
-        'data-focused': 'false',
-        transform: `translate(${CX}, ${y.toFixed(2)})`,
-      });
-
-      const focusRing = createSvgEl('g', {
-        'data-part': 'focus-ring',
-        display: 'none',
-      });
-      focusRing.appendChild(
-        createSvgEl('circle', {
-          cx: 0,
-          cy: 0,
-          r: 12.5,
-          fill: accent,
-          'fill-opacity': 0.22,
-        }),
-      );
-      focusRing.appendChild(
-        createSvgEl('circle', {
-          cx: 0,
-          cy: 0,
-          r: 9,
-          fill: 'none',
-          stroke: '#fef08a',
-          'stroke-width': 1.8,
-        }),
-      );
-      pinGroup.appendChild(focusRing);
-
-      pinGroup.appendChild(
-        createSvgEl('circle', {
-          cx: 0,
-          cy: 0,
-          r: 5.4,
-          fill: '#080d1e',
-          'fill-opacity': 0.9,
-        }),
-      );
-
-      const pinDot = createSvgEl('circle', {
-        cx: 0,
-        cy: 0,
-        r: 3.8,
-        fill: accent,
-      });
-      pinGroup.appendChild(pinDot);
-
-      pinGroup.appendChild(
-        createSvgEl('circle', {
-          cx: 0,
-          cy: 0,
-          r: 1.3,
-          fill: '#f8fafc',
-        }),
-      );
-
-      const pillWidth = CITY_PILL_WIDTHS[city.id];
-      const pill = createSvgEl('rect', {
-        x: -(pillWidth + 12),
-        y: -9,
-        width: pillWidth,
-        height: 18,
-        rx: 5,
-        fill: 'rgba(8, 13, 30, 0.84)',
-        stroke: 'rgba(148, 163, 184, 0.28)',
-        'stroke-width': 0.8,
-      });
-      pinGroup.appendChild(pill);
-
-      const label = createSvgEl('text', {
-        x: -18,
-        y: 3.6,
-        fill: '#f1f5f9',
-        'font-size': 11,
-        'font-weight': 500,
-        'font-family': 'ui-sans-serif, system-ui, -apple-system, sans-serif',
-        'text-anchor': 'end',
-      });
-      label.textContent = city.name;
-      pinGroup.appendChild(label);
-
-      pinsGroup.appendChild(pinGroup);
-      cityNodes.set(city.id, { city, track, pinGroup, focusRing, pinDot, pill, label });
-    }
 
     tilted.appendChild(tracksGroup);
     globeClip.appendChild(tilted);
@@ -791,6 +853,8 @@ export function createSvg2dRenderer(): EarthRenderer {
     earthTiltedGroup = tilted;
     climateBandsGroup = bandsGroup;
     climateBoundariesGroup = boundariesGroup;
+    tracksGroupEl = tracksGroup;
+    pinsTiltedGroup = pinsGroup;
     axisRodGroup = rodGroup;
     northCapGroup = nCap;
     southCapGroup = sCap;
@@ -834,6 +898,7 @@ export function createSvg2dRenderer(): EarthRenderer {
     const rotateTransform = `rotate(${apparentTiltDeg.toFixed(2)}, ${CX}, ${CY})`;
 
     earthTiltedGroup.setAttribute('transform', rotateTransform);
+    pinsTiltedGroup?.setAttribute('transform', rotateTransform);
     axisRodGroup.setAttribute('transform', rotateTransform);
 
     // Keep N and S pole cap labels strictly upright along the rotated axis
@@ -955,14 +1020,68 @@ export function createSvg2dRenderer(): EarthRenderer {
     }
     setGroupChildren(climateBoundariesGroup, desiredBoundaries);
 
-    // Position city pins along their rotated latitude chord so sunlit/night side is visually accurate
+    // Dynamically reconcile 1..4 pinned city tracks & markers from astronomy.cities
+    syncCityNodes(astronomy.cities.map((c) => c.city));
+
+    // Slide each pin along its tilted latitude chord by utcHours hour angle
+    // so screen X matches CX - R * sin(sunAlt) and crosses the vertical shadow line at sunrise/sunset.
+    const counterRotateDeg = (-apparentTiltDeg).toFixed(2);
     for (const nodes of cityNodes.values()) {
-      const dx = latHalfChord(nodes.city.lat);
-      const lx = -0.24 * dx;
-      const ly = latToY(nodes.city.lat) - CY;
-      const px = CX + lx * cosA - ly * sinA;
-      const py = CY + lx * sinA + ly * cosA;
-      nodes.pinGroup.setAttribute('transform', `translate(${px.toFixed(2)}, ${py.toFixed(2)})`);
+      const hourAngleDeg = nodes.city.lon + (astronomy.utcHours - 12) * 15;
+      const wrappedHourAngleDeg = ((((hourAngleDeg + 180) % 360) + 360) % 360) - 180;
+      const hourAngleRad = hourAngleDeg * DEG_TO_RAD;
+      const halfChord = latHalfChord(nodes.city.lat);
+      const dx = -halfChord * Math.cos(hourAngleRad);
+      const dy = latToY(nodes.city.lat) - CY;
+
+      const isFront = Math.sin(hourAngleRad) >= 0;
+      nodes.pinGroup.setAttribute('data-hour-angle', wrappedHourAngleDeg.toFixed(1));
+      nodes.pinGroup.setAttribute('data-hemisphere-side', isFront ? 'front' : 'back');
+      nodes.pinGroup.setAttribute('opacity', isFront ? '1' : '0.72');
+      nodes.pinGroup.setAttribute(
+        'transform',
+        `translate(${(CX + dx).toFixed(2)}, ${(CY + dy).toFixed(2)}) rotate(${counterRotateDeg})`,
+      );
+
+      // Solid dot on front side; translucent hollow cue on back side
+      if (isFront) {
+        nodes.pinDot.setAttribute('fill', nodes.accent);
+        nodes.pinDot.setAttribute('stroke', 'none');
+        nodes.pinDot.removeAttribute('stroke-width');
+        nodes.centerDot.setAttribute('display', 'inline');
+      } else {
+        nodes.pinDot.setAttribute('fill', '#080d1e');
+        nodes.pinDot.setAttribute('stroke', nodes.accent);
+        nodes.pinDot.setAttribute('stroke-width', '1.8');
+        nodes.centerDot.setAttribute('display', 'none');
+      }
+
+      // Compute screen X to flip pill left vs right and prevent clipping outside viewBox
+      const screenX = CX + dx * cosA - dy * sinA;
+      const pillWidth = nodes.pillWidth;
+      let placeRight: boolean;
+      if (screenX < CX - 50) {
+        placeRight = screenX + 12 + pillWidth <= VIEW_WIDTH - 6;
+      } else if (screenX > CX + 30) {
+        placeRight = screenX - 12 - pillWidth < 6;
+      } else {
+        const leftFitsClear = screenX - 12 - pillWidth >= 100;
+        const rightFits = screenX + 12 + pillWidth <= VIEW_WIDTH - 6;
+        placeRight = leftFitsClear ? false : rightFits;
+      }
+
+      let pillX = placeRight ? 12 : -(pillWidth + 12);
+      const minPillX = 6 - screenX;
+      const maxPillX = VIEW_WIDTH - 6 - pillWidth - screenX;
+      if (pillX < minPillX) {
+        pillX = minPillX;
+      }
+      if (pillX > maxPillX) {
+        pillX = maxPillX;
+      }
+
+      nodes.pill.setAttribute('x', pillX.toFixed(2));
+      nodes.label.setAttribute('x', (pillX + pillWidth / 2).toFixed(2));
     }
 
     applyFocusStyles();
@@ -984,6 +1103,8 @@ export function createSvg2dRenderer(): EarthRenderer {
     earthTiltedGroup = null;
     climateBandsGroup = null;
     climateBoundariesGroup = null;
+    tracksGroupEl = null;
+    pinsTiltedGroup = null;
     axisRodGroup = null;
     northCapGroup = null;
     southCapGroup = null;

@@ -4,15 +4,21 @@ export type CameraMode = 'earth' | 'orbit';
 
 export type RenderMode = '2d' | '3d';
 
-export type CityId = 'melbourne' | 'london' | 'jakarta';
+export type CityId = string;
+
+export type GlobeStyle = 'satellite' | 'stylized';
+
+export type DaylightPhase = 'day' | 'twilight' | 'night';
 
 export type BandId = 'tropical' | 'subtropical' | 'temperate' | 'polar';
 
 export interface CityConfig {
   id: CityId;
   name: string;
+  country: string;
   lat: number;
   lon: number;
+  ianaTz: string;
   regionLabel: string;
   isTropical: boolean;
 }
@@ -45,11 +51,17 @@ export interface CitySnapshot {
   daylightFormatted: string;
   noonAngleDeg: number;
   seasonLabel: string;
+  localTimeFormatted: string;
+  timeZoneShort: string;
+  currentSunAltDeg: number;
+  daylightPhase: DaylightPhase;
 }
 
 export interface AstronomySnapshot {
   dayOfYear: number;
   dateLabel: string;
+  utcHours: number;
+  utcFormatted: string;
   eclipticLonDeg: number;
   declinationDeg: number;
   tiltDeg: TiltAngle;
@@ -63,12 +75,16 @@ export interface AstronomySnapshot {
 
 export interface AppState {
   dayOfYear: number;
+  utcHours: number;
+  liveClock: boolean;
   tiltDeg: TiltAngle;
   showClimateBands: boolean;
   cameraMode: CameraMode;
   renderMode: RenderMode;
+  globeStyle: GlobeStyle;
   isPlaying: boolean;
   selectedCity: CityId | null;
+  pinnedCityIds: readonly CityId[];
   reducedMotion: boolean;
   webglAvailable: boolean;
   whyOpen: boolean;

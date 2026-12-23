@@ -5,10 +5,13 @@ import zlib from 'node:zlib';
 const DIST_DIR = path.resolve(process.cwd(), 'dist');
 const INDEX_HTML_PATH = path.join(DIST_DIR, 'index.html');
 const ASSETS_DIR = path.join(DIST_DIR, 'assets');
+const TEXTURES_DIR = path.join(DIST_DIR, 'textures');
 
 const ENTRY_BUDGET_BYTES = 35 * 1024;
-const TOTAL_JS_BUDGET_BYTES = 200 * 1024;
-const FORBIDDEN_TEXTURE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.ktx2']);
+const TOTAL_JS_BUDGET_BYTES = 215 * 1024;
+const TEXTURE_BUDGET_BYTES = 320 * 1024;
+const REQUIRED_TEXTURES = ['earth-day.webp', 'earth-night.webp'];
+const FORBIDDEN_TEXTURE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.bmp', '.ktx2']);
 
 function formatKB(bytes) {
   return `${(bytes / 1024).toFixed(2)} KB`;
@@ -47,7 +50,25 @@ function findForbiddenTextures(dirPath) {
       const ext = path.extname(entry.name).toLowerCase();
       if (FORBIDDEN_TEXTURE_EXTS.has(ext)) {
         matches.push(path.relative(DIST_DIR, fullPath));
+      } else if (ext === '.webp' && path.dirname(fullPath) !== TEXTURES_DIR) {
+        matches.push(path.relative(DIST_DIR, fullPath));
       }
+    }
+  }
+  return matches;
+}
+
+function findTexturePreloads(html) {
+  const matches = [];
+  const linkTags = html.match(/<link\b[^>]*>/gi) ?? [];
+  for (const tag of linkTags) {
+    const isPreload = /\brel\s*=\s*["'][^"']*\bpreload\b[^"']*["']/i.test(tag);
+    if (!isPreload) continue;
+    const hrefMatch = tag.match(/\bhref\s*=\s*["']([^"']+)["']/i);
+    if (hrefMatch?.[1] && /\/textures\//i.test(hrefMatch[1])) {
+      matches.push(hrefMatch[1]);
+    } else if (hrefMatch?.[1] && /^textures\//i.test(hrefMatch[1])) {
+      matches.push(hrefMatch[1]);
     }
   }
   return matches;
@@ -106,7 +127,28 @@ function main() {
   const lazyGzipBytes = lazyChunks.reduce((sum, item) => sum + item.gzipBytes, 0);
   const totalJsGzipBytes = jsMeasurements.reduce((sum, item) => sum + item.gzipBytes, 0);
   const totalCssGzipBytes = cssMeasurements.reduce((sum, item) => sum + item.gzipBytes, 0);
-  const textureFiles = findForbiddenTextures(DIST_DIR);
+  const forbiddenTextureFiles = findForbiddenTextures(DIST_DIR);
+  const texturePreloads = findTexturePreloads(indexHtml);
+
+  const webpMeasurements = fs.existsSync(TEXTURES_DIR)
+    ? fs
+        .readdirSync(TEXTURES_DIR)
+        .filter((file) => path.extname(file).toLowerCase() === '.webp')
+        .sort()
+        .map((file) => {
+          const fullPath = path.join(TEXTURES_DIR, file);
+          const stat = fs.statSync(fullPath);
+          return {
+            file: path.join('textures', file),
+            name: file,
+            rawBytes: stat.size,
+          };
+        })
+    : [];
+  const totalTextureRawBytes = webpMeasurements.reduce((sum, item) => sum + item.rawBytes, 0);
+  const missingTextures = REQUIRED_TEXTURES.filter(
+    (name) => !webpMeasurements.some((item) => item.name === name),
+  );
 
   const violations = [];
   if (entryChunk.gzipBytes > ENTRY_BUDGET_BYTES) {
@@ -119,9 +161,24 @@ function main() {
       `Total JS gzip size ${totalJsGzipBytes} B (${formatKB(totalJsGzipBytes)}) exceeds ${TOTAL_JS_BUDGET_BYTES} B (${formatKB(TOTAL_JS_BUDGET_BYTES)})`,
     );
   }
-  if (textureFiles.length > 0) {
+  if (missingTextures.length > 0) {
     violations.push(
-      `Found ${textureFiles.length} forbidden image texture(s) in dist/: ${textureFiles.join(', ')}`,
+      `Missing required WebP texture(s) in dist/textures/: ${missingTextures.join(', ')}`,
+    );
+  }
+  if (totalTextureRawBytes > TEXTURE_BUDGET_BYTES) {
+    violations.push(
+      `Combined WebP texture raw size ${totalTextureRawBytes} B (${formatKB(totalTextureRawBytes)}) exceeds ${TEXTURE_BUDGET_BYTES} B (${formatKB(TEXTURE_BUDGET_BYTES)})`,
+    );
+  }
+  if (forbiddenTextureFiles.length > 0) {
+    violations.push(
+      `Found ${forbiddenTextureFiles.length} forbidden image texture(s) in dist/: ${forbiddenTextureFiles.join(', ')}`,
+    );
+  }
+  if (texturePreloads.length > 0) {
+    violations.push(
+      `Found ${texturePreloads.length} forbidden texture preload link(s) in dist/index.html: ${texturePreloads.join(', ')}`,
     );
   }
 
@@ -137,6 +194,12 @@ function main() {
       role: 'CSS (info)',
       raw: formatKB(item.rawBytes),
       gzip: `${formatKB(item.gzipBytes)} (${item.gzipBytes} B)`,
+    })),
+    ...webpMeasurements.map((item) => ({
+      asset: item.file,
+      role: 'WebP texture',
+      raw: `${formatKB(item.rawBytes)} (${item.rawBytes} B)`,
+      gzip: 'n/a (raw budget)',
     })),
   ];
 
@@ -175,7 +238,13 @@ function main() {
     console.log(`CSS (info)     : ${formatKB(totalCssGzipBytes)} (${totalCssGzipBytes} B)`);
   }
   console.log(
-    `Image textures : ${textureFiles.length} / 0 [${textureFiles.length === 0 ? 'PASS' : 'FAIL'}]`,
+    `WebP textures  : ${formatKB(totalTextureRawBytes)} (${totalTextureRawBytes} B) / ${formatKB(TEXTURE_BUDGET_BYTES)} (${TEXTURE_BUDGET_BYTES} B) [${missingTextures.length === 0 && totalTextureRawBytes <= TEXTURE_BUDGET_BYTES ? 'PASS' : 'FAIL'}]`,
+  );
+  console.log(
+    `Forbidden imgs : ${forbiddenTextureFiles.length} / 0 [${forbiddenTextureFiles.length === 0 ? 'PASS' : 'FAIL'}]`,
+  );
+  console.log(
+    `Tex preloads   : ${texturePreloads.length} / 0 [${texturePreloads.length === 0 ? 'PASS' : 'FAIL'}]`,
   );
   console.log(`Verdict        : ${violations.length === 0 ? 'PASS' : 'FAIL'}`);
 

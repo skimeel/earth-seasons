@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { getCityById } from '../src/data/worldCities';
 import { computeAstronomy, SNAP_MARKERS } from '../src/engine/astronomy';
 import { createStore } from '../src/engine/store';
 import { createSvg2dRenderer } from '../src/renderers/svg2d';
+import type { CityConfig } from '../src/types';
 
 const DEC_SOLSTICE = SNAP_MARKERS.find((m) => m.id === 'dec-solstice')!.dayOfYear;
 const JUN_SOLSTICE = SNAP_MARKERS.find((m) => m.id === 'jun-solstice')!.dayOfYear;
@@ -180,5 +182,145 @@ describe('2D SVG Earth renderer', () => {
     renderer.dispose();
     renderer.dispose(); // idempotent
     expect(container.querySelector('svg')).toBeNull();
+  });
+
+  it('dynamically renders 1 to 4 pinned cities from astronomy.cities with slot colors and safe pill widths', () => {
+    const container = document.createElement('div');
+    const renderer = createSvg2dRenderer();
+    renderer.mount(container);
+
+    const melbourne = getCityById('melbourne')!;
+    const london = getCityById('london')!;
+    const jakarta = getCityById('jakarta')!;
+    const tokyo = getCityById('tokyo')!;
+    const longCity = getCityById('bandar-seri-begawan')!;
+
+    const renderCities = (cities: CityConfig[]) => {
+      const state = createStore({ pinnedCityIds: cities.map((c) => c.id) }).getState();
+      renderer.update(state, computeAstronomy(state.dayOfYear, state.tiltDeg, state.utcHours, cities));
+    };
+
+    // 4 pinned cities (adding Tokyo)
+    renderCities([melbourne, london, jakarta, tokyo]);
+    expect(container.querySelectorAll('[data-city-pin]').length).toBe(4);
+    expect(container.querySelectorAll('[data-city-track]').length).toBe(4);
+    expect(container.querySelector('[data-city-pin="tokyo"]')).not.toBeNull();
+
+    const slotColors = [
+      'var(--pin-slot-0, #fbbf24)',
+      'var(--pin-slot-1, #38bdf8)',
+      'var(--pin-slot-2, #fb923c)',
+      'var(--pin-slot-3, #a78bfa)',
+    ];
+    ['melbourne', 'london', 'jakarta', 'tokyo'].forEach((id, idx) => {
+      const track = container.querySelector(`[data-city-track="${id}"]`);
+      expect(track?.getAttribute('stroke')).toBe(slotColors[idx]);
+    });
+
+    // Long city name fits cleanly within viewBox="0 0 520 420"
+    renderCities([melbourne, longCity]);
+    expect(container.querySelectorAll('[data-city-pin]').length).toBe(2);
+    const longPin = container.querySelector('[data-city-pin="bandar-seri-begawan"]')!;
+    const longPill = longPin.querySelector('rect')!;
+    const pillWidth = Number(longPill.getAttribute('width'));
+    expect(pillWidth).toBeGreaterThanOrEqual(Math.max(54, longCity.name.length * 7.2 + 16) - 0.1);
+    const transform = longPin.getAttribute('transform') ?? '';
+    const translateMatch = /translate\((-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\)/.exec(transform);
+    expect(translateMatch).not.toBeNull();
+    const pinX = Number(translateMatch![1]);
+    const pillX = Number(longPill.getAttribute('x'));
+    expect(pinX + pillX).toBeGreaterThanOrEqual(0);
+    expect(pinX + pillX + pillWidth).toBeLessThanOrEqual(520);
+
+    // 1 pinned city (removing down to Melbourne)
+    renderCities([melbourne]);
+    expect(container.querySelectorAll('[data-city-pin]').length).toBe(1);
+    expect(container.querySelectorAll('[data-city-track]').length).toBe(1);
+    expect(container.querySelector('[data-city-pin="melbourne"]')).not.toBeNull();
+    expect(container.querySelector('[data-city-pin="tokyo"]')).toBeNull();
+    expect(container.querySelector('[data-city-pin="london"]')).toBeNull();
+    expect(container.querySelector('[data-city-pin="jakarta"]')).toBeNull();
+
+    renderer.dispose();
+  });
+
+  it('slides city pins horizontally by utcHours hour angle, crosses terminator at sunrise/sunset, flips pills, and keeps labels upright', () => {
+    const container = document.createElement('div');
+    const renderer = createSvg2dRenderer();
+    renderer.mount(container);
+
+    const melbourne = getCityById('melbourne')!;
+    const parsePinTransform = (selector: string) => {
+      const transform = container.querySelector(selector)?.getAttribute('transform') ?? '';
+      const tMatch = /translate\((-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\)/.exec(transform);
+      const rMatch = /rotate\((-?\d+(?:\.\d+)?)\)/.exec(transform);
+      expect(tMatch).not.toBeNull();
+      return {
+        x: Number(tMatch![1]),
+        y: Number(tMatch![2]),
+        rotate: rMatch ? Number(rMatch[1]) : 0,
+      };
+    };
+
+    const renderAtUtc = (dayOfYear: number, utcHours: number) => {
+      const state = createStore({ dayOfYear, tiltDeg: 23.5, utcHours, pinnedCityIds: ['melbourne'] }).getState();
+      const astro = computeAstronomy(dayOfYear, 23.5, utcHours, [melbourne]);
+      renderer.update(state, astro);
+      return astro;
+    };
+
+    const noonUtc = 12 - melbourne.lon / 15; // ~2.336 UTC -> H = 0
+    const halfChord = 135 * Math.cos((melbourne.lat * Math.PI) / 180);
+
+    // Equinox solar noon: far left sunlit side, front hemisphere, pill flipped right
+    renderAtUtc(MAR_EQUINOX, noonUtc);
+    const noonPin = parsePinTransform('[data-city-pin="melbourne"]');
+    const noonEl = container.querySelector('[data-city-pin="melbourne"]')!;
+    expect(noonPin.x).toBeCloseTo(280 - halfChord, 0);
+    expect(noonEl.getAttribute('data-hemisphere-side')).toBe('front');
+    expect(noonEl.getAttribute('opacity')).toBe('1');
+    expect(Number(noonEl.querySelector('rect')?.getAttribute('x'))).toBeGreaterThan(0);
+
+    // Equinox sunset (H = +90 deg): crosses vertical terminator x = 280 on front hemisphere
+    renderAtUtc(MAR_EQUINOX, noonUtc + 6);
+    const sunsetPin = parsePinTransform('[data-city-pin="melbourne"]');
+    const sunsetEl = container.querySelector('[data-city-pin="melbourne"]')!;
+    expect(Math.abs(sunsetPin.x - 280)).toBeLessThan(2);
+    expect(sunsetEl.getAttribute('data-hemisphere-side')).toBe('front');
+    expect(sunsetEl.getAttribute('opacity')).toBe('1');
+
+    // Equinox midnight (H = +180 deg): far right night side, pill flipped left
+    renderAtUtc(MAR_EQUINOX, noonUtc + 12);
+    const midnightPin = parsePinTransform('[data-city-pin="melbourne"]');
+    const midnightEl = container.querySelector('[data-city-pin="melbourne"]')!;
+    expect(midnightPin.x).toBeCloseTo(280 + halfChord, 0);
+    expect(Number(midnightEl.querySelector('rect')?.getAttribute('x'))).toBeLessThan(0);
+
+    // Equinox sunrise (H = -90 deg): crosses terminator on back hemisphere with translucent cue
+    renderAtUtc(MAR_EQUINOX, noonUtc + 18);
+    const sunrisePin = parsePinTransform('[data-city-pin="melbourne"]');
+    const sunriseEl = container.querySelector('[data-city-pin="melbourne"]')!;
+    expect(Math.abs(sunrisePin.x - 280)).toBeLessThan(2);
+    expect(sunriseEl.getAttribute('data-hemisphere-side')).toBe('back');
+    expect(Number(sunriseEl.getAttribute('opacity'))).toBeCloseTo(0.72, 2);
+
+    // June Solstice: tilted pin group counter-rotates by -apparentTiltDeg so pill stays upright,
+    // and screen X matches CX - R * sin(currentSunAltDeg)
+    const junAstro = renderAtUtc(JUN_SOLSTICE, 4);
+    const tiltedGroup = container.querySelector('[data-part="earth-tilted"]')!;
+    const parentRotateMatch = /rotate\((-?\d+(?:\.\d+)?),\s*280,\s*210\)/.exec(
+      tiltedGroup.getAttribute('transform') ?? '',
+    );
+    expect(parentRotateMatch).not.toBeNull();
+    const apparentTiltDeg = Number(parentRotateMatch![1]);
+    const junPin = parsePinTransform('[data-city-pin="melbourne"]');
+    expect(junPin.rotate).toBeCloseTo(-apparentTiltDeg, 1);
+
+    const theta = (apparentTiltDeg * Math.PI) / 180;
+    const screenX = 280 + (junPin.x - 280) * Math.cos(theta) - (junPin.y - 210) * Math.sin(theta);
+    const expectedScreenX = 280 - 135 * Math.sin((junAstro.cities[0].currentSunAltDeg * Math.PI) / 180);
+    expect(screenX).toBeCloseTo(expectedScreenX, 0);
+
+    renderer.dispose();
   });
 });

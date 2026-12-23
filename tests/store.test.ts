@@ -1,16 +1,29 @@
 import { describe, expect, it, vi } from 'vitest';
-import { SNAP_RADIUS_DAYS, YEAR_PLAYBACK_SECONDS, createStore } from '../src/engine/store';
+import {
+  MAX_PINNED_CITIES,
+  MIN_PINNED_CITIES,
+  SNAP_RADIUS_DAYS,
+  YEAR_PLAYBACK_SECONDS,
+  createStore,
+} from '../src/engine/store';
 
 describe('app store', () => {
-  it('defaults to Dec 21, 23.5 deg tilt, bands on, earth view, paused', () => {
+  it('defaults to Dec 21, 23.5 deg tilt, bands on, earth view, paused, plus V2 defaults', () => {
+    expect(MAX_PINNED_CITIES).toBe(4);
+    expect(MIN_PINNED_CITIES).toBe(1);
+
     const s = createStore().getState();
     expect(s.dayOfYear).toBeCloseTo(354.44, 2);
+    expect(s.utcHours).toBe(2);
+    expect(s.liveClock).toBe(false);
     expect(s.tiltDeg).toBe(23.5);
     expect(s.showClimateBands).toBe(true);
     expect(s.cameraMode).toBe('earth');
     expect(s.renderMode).toBe('2d');
+    expect(s.globeStyle).toBe('satellite');
     expect(s.isPlaying).toBe(false);
     expect(s.selectedCity).toBeNull();
+    expect(s.pinnedCityIds).toEqual(['melbourne', 'london', 'jakarta']);
     expect(s.whyOpen).toBe(false);
   });
 
@@ -174,5 +187,154 @@ describe('app store', () => {
     unsubscribe();
     store.setTilt(0);
     expect(listener).toHaveBeenCalledTimes(7);
+  });
+
+  it('sanitizes initial utcHours and pinnedCityIds in createStore', () => {
+    const wrapped = createStore({
+      utcHours: -3,
+      pinnedCityIds: ['tokyo', 'unknown-city', 'tokyo', 'paris', 'cairo', 'lima', 'seoul'],
+    }).getState();
+    expect(wrapped.utcHours).toBe(21);
+    expect(wrapped.pinnedCityIds).toEqual(['tokyo', 'paris', 'cairo', 'lima']);
+
+    const emptyPins = createStore({
+      utcHours: Number.NaN,
+      pinnedCityIds: ['not-a-city'],
+    }).getState();
+    expect(emptyPins.utcHours).toBe(2);
+    expect(emptyPins.pinnedCityIds).toEqual(['melbourne', 'london', 'jakarta']);
+  });
+
+  it('wraps utcHours across 0 <-> 24 cleanly and turns off liveClock (Review Focus #1)', () => {
+    const store = createStore({ utcHours: 1, liveClock: true });
+    const listener = vi.fn();
+    store.subscribe(listener);
+
+    store.stepUtcHours(-2);
+    expect(store.getState().utcHours).toBe(23);
+    expect(store.getState().liveClock).toBe(false);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    store.stepUtcHours(2);
+    expect(store.getState().utcHours).toBe(1);
+
+    store.setUtcHours(24);
+    expect(store.getState().utcHours).toBe(0);
+
+    store.setUtcHours(-0.5);
+    expect(store.getState().utcHours).toBe(23.5);
+
+    store.setUtcHours(Number.NaN);
+    store.stepUtcHours(Number.POSITIVE_INFINITY);
+    expect(store.getState().utcHours).toBe(23.5);
+  });
+
+  it('syncs liveClock from UTC Date, pauses playback, and disables liveClock on manual date or play changes', () => {
+    const store = createStore({ isPlaying: true, dayOfYear: 10, utcHours: 0 });
+    const listener = vi.fn();
+    store.subscribe(listener);
+
+    store.setLiveClock(true, new Date('2026-06-21T14:30:00Z'));
+    expect(store.getState().liveClock).toBe(true);
+    expect(store.getState().dayOfYear).toBe(171);
+    expect(store.getState().utcHours).toBeCloseTo(14.5, 6);
+    expect(store.getState().isPlaying).toBe(false);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // syncLiveClockTick updates when liveClock is true
+    store.syncLiveClockTick(new Date('2026-06-21T15:00:00Z'));
+    expect(store.getState().utcHours).toBeCloseTo(15, 6);
+
+    // Leap day Feb 29 clamps cleanly without shifting Mar 1
+    store.syncLiveClockTick(new Date('2024-02-29T12:00:00Z'));
+    expect(store.getState().dayOfYear).toBe(58);
+    expect(store.getState().utcHours).toBeCloseTo(12, 6);
+    store.syncLiveClockTick(new Date('2024-03-01T00:00:00Z'));
+    expect(store.getState().dayOfYear).toBe(59);
+
+    // setPlaying(false) does not disable liveClock
+    store.setPlaying(false);
+    expect(store.getState().liveClock).toBe(true);
+
+    // Scrubbing date turns liveClock off atomically
+    store.setDayOfYear(100);
+    expect(store.getState().dayOfYear).toBe(100);
+    expect(store.getState().liveClock).toBe(false);
+
+    // syncLiveClockTick is a no-op when liveClock is false
+    store.syncLiveClockTick(new Date('2026-12-21T06:00:00Z'));
+    expect(store.getState().dayOfYear).toBe(100);
+
+    // stepDayOfYear, jumpToSnap, setPlaying(true), togglePlaying() turn off liveClock
+    store.setLiveClock(true, new Date('2026-06-21T14:30:00Z'));
+    store.stepDayOfYear(1);
+    expect(store.getState().liveClock).toBe(false);
+
+    store.setLiveClock(true, new Date('2026-06-21T14:30:00Z'));
+    store.jumpToSnap(1);
+    expect(store.getState().liveClock).toBe(false);
+
+    store.setLiveClock(true, new Date('2026-06-21T14:30:00Z'));
+    store.setPlaying(true);
+    expect(store.getState().isPlaying).toBe(true);
+    expect(store.getState().liveClock).toBe(false);
+
+    store.setLiveClock(true, new Date('2026-06-21T14:30:00Z'));
+    store.togglePlaying();
+    expect(store.getState().isPlaying).toBe(true);
+    expect(store.getState().liveClock).toBe(false);
+
+    store.setLiveClock(false);
+    expect(store.getState().liveClock).toBe(false);
+  });
+
+  it('updates globeStyle via setGlobeStyle', () => {
+    const store = createStore();
+    expect(store.getState().globeStyle).toBe('satellite');
+    store.setGlobeStyle('stylized');
+    expect(store.getState().globeStyle).toBe('stylized');
+  });
+
+  it('enforces 1..4 pinned cities, rejects duplicates/unknowns, clears selectedCity on remove, and resets (Review Focus #2)', () => {
+    const store = createStore();
+
+    // Reject unknown and duplicate IDs
+    expect(store.addPinnedCity('atlantis')).toBe(false);
+    expect(store.addPinnedCity('melbourne')).toBe(false);
+    expect(store.getState().pinnedCityIds).toEqual(['melbourne', 'london', 'jakarta']);
+
+    // Add 4th city succeeds; 5th city is rejected
+    expect(store.addPinnedCity('tokyo')).toBe(true);
+    expect(store.getState().pinnedCityIds).toEqual(['melbourne', 'london', 'jakarta', 'tokyo']);
+    expect(store.addPinnedCity('paris')).toBe(false);
+    expect(store.getState().pinnedCityIds).toHaveLength(4);
+
+    // Selecting a city and removing a different city keeps selectedCity
+    store.selectCity('tokyo');
+    expect(store.removePinnedCity('london')).toBe(true);
+    expect(store.getState().selectedCity).toBe('tokyo');
+
+    // Removing the selected city clears selectedCity atomically
+    const listener = vi.fn();
+    store.subscribe(listener);
+    expect(store.removePinnedCity('tokyo')).toBe(true);
+    expect(store.getState().selectedCity).toBeNull();
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // Removing a city that is not pinned returns false
+    expect(store.removePinnedCity('tokyo')).toBe(false);
+
+    // Removing down to 1 city works; removing the last city is rejected
+    expect(store.removePinnedCity('jakarta')).toBe(true);
+    expect(store.getState().pinnedCityIds).toEqual(['melbourne']);
+    expect(store.removePinnedCity('melbourne')).toBe(false);
+    expect(store.getState().pinnedCityIds).toEqual(['melbourne']);
+
+    // Reset restores defaults and clears non-default selectedCity
+    store.addPinnedCity('paris');
+    store.selectCity('paris');
+    store.resetPinnedCities();
+    expect(store.getState().pinnedCityIds).toEqual(['melbourne', 'london', 'jakarta']);
+    expect(store.getState().selectedCity).toBeNull();
   });
 });
