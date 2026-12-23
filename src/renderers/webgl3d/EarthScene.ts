@@ -1,0 +1,1159 @@
+import {
+  AdditiveBlending,
+  AmbientLight,
+  BackSide,
+  BufferGeometry,
+  CanvasTexture,
+  CylinderGeometry,
+  DirectionalLight,
+  DoubleSide,
+  Float32BufferAttribute,
+  Group,
+  Line,
+  LineBasicMaterial,
+  LineDashedMaterial,
+  LineLoop,
+  Mesh,
+  MeshBasicMaterial,
+  MeshStandardMaterial,
+  PerspectiveCamera,
+  RingGeometry,
+  SRGBColorSpace,
+  Scene,
+  ShaderMaterial,
+  SphereGeometry,
+  Sprite,
+  SpriteMaterial,
+  Vector3,
+  WebGLRenderer,
+} from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { CITIES } from '../../data/cities';
+import { SNAP_MARKERS } from '../../engine/astronomy';
+import type {
+  AppState,
+  AstronomySnapshot,
+  CameraMode,
+  CityId,
+  TiltAngle,
+} from '../../types';
+import type { EarthRenderer } from '../types';
+import {
+  EARTH_RADIUS,
+  ORBIT_RADIUS,
+  type Vec3,
+  getEarthOrbitPosition,
+  getSunDirectionFromEarth,
+  getSunRelativeCameraPosition,
+  getTargetSpinForCity,
+  latLonToSpherePoint,
+  lerpAngleShortest,
+} from './cameraMath';
+import { drawBaseEarthCanvas, drawClimateBandsCanvas } from './textures';
+
+const DEG_TO_RAD = Math.PI / 180;
+const TWO_PI = Math.PI * 2;
+const SPIN_SPEED_RAD_PER_SEC = TWO_PI / 24;
+
+const EARTH_DEFAULT_DISTANCE = 6.6;
+const EARTH_DEFAULT_ELEVATION_RAD = 0.24;
+const EARTH_MIN_DISTANCE = 3.6;
+const EARTH_MAX_DISTANCE = 8.5;
+const EARTH_MIN_ELEVATION_RAD = -1.15;
+const EARTH_MAX_ELEVATION_RAD = 1.15;
+
+const ORBIT_VIEW_POS = new Vector3(0, 14.5, 22);
+const ORBIT_MIN_DISTANCE = 12;
+const ORBIT_MAX_DISTANCE = 42;
+const ORBIT_EARTH_SCALE = 1.55;
+
+const TILT_TRANSITION_MS = 350;
+const CAMERA_TRANSITION_MS = 600;
+const CITY_FOCUS_MS = 450;
+const DAMPING_SETTLE_MS = 450;
+
+const TILT_ARC_RADIUS = 2.02;
+const TILT_ARC_SEGMENTS = 24;
+const ORBIT_SEGMENTS = 96;
+
+const CITY_ACCENTS: Record<CityId, number> = {
+  melbourne: 0xfbbf24,
+  london: 0x7dd3fc,
+  jakarta: 0xfb923c,
+};
+
+const UP_AXIS = new Vector3(0, 1, 0);
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+function easeOutCubic(t: number): number {
+  const inv = 1 - t;
+  return 1 - inv * inv * inv;
+}
+
+function normalizeAngleRad(rad: number): number {
+  return Math.atan2(Math.sin(rad), Math.cos(rad));
+}
+
+function createSolarHaloTexture(): CanvasTexture {
+  const size = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const half = size / 2;
+    const grad = ctx.createRadialGradient(half, half, 0, half, half, half);
+    grad.addColorStop(0, 'rgba(255, 248, 220, 0.95)');
+    grad.addColorStop(0.22, 'rgba(251, 191, 36, 0.62)');
+    grad.addColorStop(0.55, 'rgba(245, 158, 11, 0.16)');
+    grad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+  }
+  const texture = new CanvasTexture(canvas);
+  texture.colorSpace = SRGBColorSpace;
+  return texture;
+}
+
+interface CityPinEntry {
+  cityId: CityId;
+  lonDeg: number;
+  highlightRing: Mesh;
+  highlightMat: MeshBasicMaterial;
+}
+
+interface TiltTransition {
+  fromRad: number;
+  toRad: number;
+  startMs: number;
+  durationMs: number;
+}
+
+interface SpinTransition {
+  fromRad: number;
+  toRad: number;
+  startMs: number;
+  durationMs: number;
+}
+
+interface CameraTransition {
+  targetMode: CameraMode;
+  fromTarget: Vector3;
+  fromDist: number;
+  fromElev: number;
+  fromAz: number;
+  fromScale: number;
+  toScale: number;
+  startMs: number;
+  durationMs: number;
+}
+
+function offsetToSpherical(offset: Vector3): { dist: number; elev: number; az: number } {
+  const dist = Math.max(0.001, offset.length());
+  const elev = clamp(Math.asin(clamp(offset.y / dist, -1, 1)), -Math.PI / 2 + 0.01, Math.PI / 2 - 0.01);
+  const az = Math.atan2(offset.z, offset.x);
+  return { dist, elev, az };
+}
+
+export function resolveCancelledCameraTransition(
+  transition: { targetMode: CameraMode; toScale: number },
+  earthPos: Vec3,
+): { scale: number; target: Vec3 } {
+  return {
+    scale: transition.toScale,
+    target:
+      transition.targetMode === 'orbit'
+        ? { x: 0, y: 0, z: 0 }
+        : { x: earthPos.x, y: earthPos.y, z: earthPos.z },
+  };
+}
+
+export function createWebgl3dRenderer(opts?: { onContextLost?: () => void }): EarthRenderer {
+  let containerEl: HTMLElement | null = null;
+  let renderer: WebGLRenderer | null = null;
+  let scene: Scene | null = null;
+  let camera: PerspectiveCamera | null = null;
+  let controls: OrbitControls | null = null;
+  let resizeObserver: ResizeObserver | null = null;
+
+  let orbitPropsGroup: Group | null = null;
+  let earthOrbitGroup: Group | null = null;
+  let tiltGroup: Group | null = null;
+  let spinGroup: Group | null = null;
+  let climateMesh: Mesh | null = null;
+  let sunLight: DirectionalLight | null = null;
+  let tiltArcLine: Line | null = null;
+  let tiltArcAttr: Float32BufferAttribute | null = null;
+
+  let baseTexture: CanvasTexture | null = null;
+  let climateTexture: CanvasTexture | null = null;
+  let climateCanvas: HTMLCanvasElement | null = null;
+  const disposableGeometries: BufferGeometry[] = [];
+  const disposableMaterials: (
+    | MeshBasicMaterial
+    | MeshStandardMaterial
+    | LineBasicMaterial
+    | LineDashedMaterial
+    | SpriteMaterial
+    | ShaderMaterial
+  )[] = [];
+  const disposableTextures: CanvasTexture[] = [];
+  const cityPins = new Map<CityId, CityPinEntry>();
+
+  let rafId = 0;
+  let lastFrameMs = 0;
+  let disposed = false;
+  let contextLost = false;
+
+  let currentEclipticLonDeg = 270;
+  let prevEclipticLonRad = 270 * DEG_TO_RAD;
+  const prevEarthPos = new Vector3();
+  const earthPosVec = new Vector3();
+  const tempOffset = new Vector3();
+  const tempTarget = new Vector3();
+
+  let currentTiltRad = 23.5 * DEG_TO_RAD;
+  let targetTiltDeg: TiltAngle = 23.5;
+  let lastClimateTilt: TiltAngle | null = null;
+  let lastClimateVisible: boolean | null = null;
+
+  let currentCameraMode: CameraMode = 'earth';
+  let currentEarthScale = 1;
+  let reducedMotion = false;
+  let selectedCity: CityId | null = null;
+  let hasReceivedState = false;
+
+  let userDistance = EARTH_DEFAULT_DISTANCE;
+  let userElevationRad = EARTH_DEFAULT_ELEVATION_RAD;
+  let userAzimuthOffsetRad = 0;
+
+  let isUserDragging = false;
+  let isApplyingCamera = false;
+  let dampingUntilMs = 0;
+
+  let tiltTransition: TiltTransition | null = null;
+  let spinTransition: SpinTransition | null = null;
+  let cameraTransition: CameraTransition | null = null;
+
+  function trackGeometry<T extends BufferGeometry>(geo: T): T {
+    disposableGeometries.push(geo);
+    return geo;
+  }
+
+  function trackMaterial<
+    T extends
+      | MeshBasicMaterial
+      | MeshStandardMaterial
+      | LineBasicMaterial
+      | LineDashedMaterial
+      | SpriteMaterial
+      | ShaderMaterial,
+  >(mat: T): T {
+    disposableMaterials.push(mat);
+    return mat;
+  }
+
+  function trackTexture<T extends CanvasTexture>(tex: T): T {
+    disposableTextures.push(tex);
+    return tex;
+  }
+
+  function updateTiltArc(tiltRad: number): void {
+    if (!tiltArcLine || !tiltArcAttr) {
+      return;
+    }
+    const visible = Math.abs(tiltRad) > 0.004;
+    tiltArcLine.visible = visible;
+    if (!visible) {
+      return;
+    }
+    const arr = tiltArcAttr.array as Float32Array;
+    for (let i = 0; i <= TILT_ARC_SEGMENTS; i += 1) {
+      const a = (tiltRad * i) / TILT_ARC_SEGMENTS;
+      const idx = i * 3;
+      arr[idx] = -TILT_ARC_RADIUS * Math.sin(a);
+      arr[idx + 1] = TILT_ARC_RADIUS * Math.cos(a);
+      arr[idx + 2] = 0;
+    }
+    tiltArcAttr.needsUpdate = true;
+  }
+
+  function syncOrbitPropsVisibility(): void {
+    if (orbitPropsGroup) {
+      orbitPropsGroup.visible = currentCameraMode === 'orbit' || cameraTransition !== null;
+    }
+  }
+
+  function applySunAndEarthPosition(): void {
+    const pos = getEarthOrbitPosition(currentEclipticLonDeg, ORBIT_RADIUS);
+    earthPosVec.set(pos.x, pos.y, pos.z);
+    earthOrbitGroup?.position.copy(earthPosVec);
+
+    if (sunLight) {
+      const sunDir = getSunDirectionFromEarth(currentEclipticLonDeg);
+      sunLight.position.set(
+        pos.x + sunDir.x * 24,
+        pos.y + sunDir.y * 24,
+        pos.z + sunDir.z * 24,
+      );
+      sunLight.target.position.copy(earthPosVec);
+    }
+  }
+
+  function applyEarthControlsBounds(mode: CameraMode): void {
+    if (!controls) {
+      return;
+    }
+    if (mode === 'orbit') {
+      controls.minDistance = ORBIT_MIN_DISTANCE;
+      controls.maxDistance = ORBIT_MAX_DISTANCE;
+      controls.minPolarAngle = 0.2;
+      controls.maxPolarAngle = Math.PI / 2 - 0.05;
+    } else {
+      controls.minDistance = EARTH_MIN_DISTANCE;
+      controls.maxDistance = EARTH_MAX_DISTANCE;
+      controls.minPolarAngle = Math.PI / 2 - EARTH_MAX_ELEVATION_RAD;
+      controls.maxPolarAngle = Math.PI / 2 - EARTH_MIN_ELEVATION_RAD;
+    }
+  }
+
+  function applySunRelativeCamera(): void {
+    if (!camera || !controls) {
+      return;
+    }
+    const desired = getSunRelativeCameraPosition(
+      earthPosVec,
+      currentEclipticLonDeg,
+      userDistance,
+      userElevationRad,
+      userAzimuthOffsetRad,
+    );
+    isApplyingCamera = true;
+    controls.target.copy(earthPosVec);
+    camera.position.set(desired.x, desired.y, desired.z);
+    camera.lookAt(controls.target);
+    isApplyingCamera = false;
+  }
+
+  function syncUserOffsetsFromCamera(): void {
+    if (!camera) {
+      return;
+    }
+    tempOffset.subVectors(camera.position, earthPosVec);
+    const dist = tempOffset.length();
+    if (dist < 1e-4) {
+      return;
+    }
+    userDistance = clamp(dist, EARTH_MIN_DISTANCE, EARTH_MAX_DISTANCE);
+    userElevationRad = clamp(
+      Math.asin(clamp(tempOffset.y / dist, -1, 1)),
+      EARTH_MIN_ELEVATION_RAD,
+      EARTH_MAX_ELEVATION_RAD,
+    );
+    const horiz = Math.hypot(tempOffset.x, tempOffset.z);
+    if (horiz > 0.05) {
+      const worldAngle = Math.atan2(tempOffset.z, -tempOffset.x);
+      userAzimuthOffsetRad = normalizeAngleRad(worldAngle - currentEclipticLonDeg * DEG_TO_RAD);
+    }
+  }
+
+  function startCameraModeTransition(nextMode: CameraMode, nowMs: number): void {
+    if (!camera || !controls) {
+      currentCameraMode = nextMode;
+      return;
+    }
+
+    const toScale = nextMode === 'orbit' ? ORBIT_EARTH_SCALE : 1;
+    if (reducedMotion || !hasReceivedState) {
+      cameraTransition = null;
+      currentCameraMode = nextMode;
+      currentEarthScale = toScale;
+      earthOrbitGroup?.scale.setScalar(toScale);
+      applyEarthControlsBounds(nextMode);
+      if (nextMode === 'orbit') {
+        isApplyingCamera = true;
+        controls.target.set(0, 0, 0);
+        camera.position.copy(ORBIT_VIEW_POS);
+        camera.lookAt(0, 0, 0);
+      } else {
+        applySunRelativeCamera();
+      }
+      isApplyingCamera = true;
+      controls.update();
+      isApplyingCamera = false;
+      return;
+    }
+
+    const fromTarget = controls.target.clone();
+    tempOffset.subVectors(camera.position, fromTarget);
+    const { dist: fromDist, elev: fromElev, az: fromAz } = offsetToSpherical(tempOffset);
+
+    // Temporarily loosen OrbitControls bounds while animating between modes
+    controls.minDistance = EARTH_MIN_DISTANCE;
+    controls.maxDistance = ORBIT_MAX_DISTANCE;
+    controls.minPolarAngle = 0.05;
+    controls.maxPolarAngle = Math.PI - 0.05;
+
+    cameraTransition = {
+      targetMode: nextMode,
+      fromTarget,
+      fromDist,
+      fromElev,
+      fromAz,
+      fromScale: currentEarthScale,
+      toScale,
+      startMs: nowMs,
+      durationMs: CAMERA_TRANSITION_MS,
+    };
+    currentCameraMode = nextMode;
+    isUserDragging = false;
+    dampingUntilMs = 0;
+    syncOrbitPropsVisibility();
+  }
+
+  function handleControlsStart(): void {
+    isUserDragging = true;
+    dampingUntilMs = 0;
+    const activeTransition = cameraTransition;
+    cameraTransition = null;
+    if (activeTransition) {
+      const snapped = resolveCancelledCameraTransition(activeTransition, earthPosVec);
+      currentEarthScale = snapped.scale;
+      earthOrbitGroup?.scale.setScalar(currentEarthScale);
+      if (controls) {
+        isApplyingCamera = true;
+        controls.target.set(snapped.target.x, snapped.target.y, snapped.target.z);
+        applyEarthControlsBounds(activeTransition.targetMode);
+        controls.update();
+        isApplyingCamera = false;
+      }
+      if (activeTransition.targetMode === 'earth') {
+        syncUserOffsetsFromCamera();
+      }
+    } else if (controls) {
+      applyEarthControlsBounds(currentCameraMode);
+    }
+    syncOrbitPropsVisibility();
+  }
+
+  function handleControlsEnd(): void {
+    isUserDragging = false;
+    dampingUntilMs = reducedMotion ? 0 : performance.now() + DAMPING_SETTLE_MS;
+  }
+
+  function handleControlsChange(): void {
+    if (isApplyingCamera || cameraTransition || currentCameraMode !== 'earth') {
+      return;
+    }
+    syncUserOffsetsFromCamera();
+    if (!isUserDragging && !reducedMotion) {
+      dampingUntilMs = performance.now() + 260;
+    }
+  }
+
+  function handleContextLost(event: Event): void {
+    event.preventDefault();
+    contextLost = true;
+    if (rafId !== 0) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    opts?.onContextLost?.();
+  }
+
+  function updateCityHighlightRings(nowMs: number): void {
+    const pulse = reducedMotion ? 1 : 1 + 0.14 * Math.sin(nowMs * 0.005);
+    const opacity = reducedMotion ? 0.92 : 0.72 + 0.24 * Math.sin(nowMs * 0.005);
+    for (const entry of cityPins.values()) {
+      const isSelected = entry.cityId === selectedCity;
+      entry.highlightRing.visible = isSelected;
+      if (isSelected) {
+        entry.highlightRing.scale.setScalar(pulse);
+        entry.highlightMat.opacity = opacity;
+      }
+    }
+  }
+
+  function resizeToContainer(): void {
+    if (!containerEl || !renderer || !camera) {
+      return;
+    }
+    const width = containerEl.clientWidth;
+    const height = containerEl.clientHeight;
+    if (width <= 0 || height <= 0) {
+      return;
+    }
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(width, height, false);
+    camera.aspect = width / height;
+    camera.updateProjectionMatrix();
+  }
+
+  function tick(nowMs: number): void {
+    if (disposed || contextLost || !renderer || !scene || !camera || !controls) {
+      return;
+    }
+
+    const dt = lastFrameMs === 0 ? 0 : Math.min((nowMs - lastFrameMs) / 1000, 0.1);
+    lastFrameMs = nowMs;
+
+    // Smooth axial tilt animation
+    if (tiltTransition) {
+      const t =
+        tiltTransition.durationMs <= 0
+          ? 1
+          : clamp((nowMs - tiltTransition.startMs) / tiltTransition.durationMs, 0, 1);
+      const e = easeOutCubic(t);
+      currentTiltRad = tiltTransition.fromRad + (tiltTransition.toRad - tiltTransition.fromRad) * e;
+      if (t >= 1) {
+        tiltTransition = null;
+      }
+      if (tiltGroup) {
+        tiltGroup.rotation.z = currentTiltRad;
+      }
+      updateTiltArc(currentTiltRad);
+    }
+
+    // Smooth city focus rotation or gentle continuous daily spin
+    if (spinGroup) {
+      if (spinTransition) {
+        const t =
+          spinTransition.durationMs <= 0
+            ? 1
+            : clamp((nowMs - spinTransition.startMs) / spinTransition.durationMs, 0, 1);
+        const e = easeOutCubic(t);
+        spinGroup.rotation.y = lerpAngleShortest(spinTransition.fromRad, spinTransition.toRad, e);
+        if (t >= 1) {
+          spinTransition = null;
+        }
+      } else if (!reducedMotion && dt > 0) {
+        spinGroup.rotation.y = normalizeAngleRad(
+          spinGroup.rotation.y + SPIN_SPEED_RAD_PER_SEC * dt,
+        );
+      }
+    }
+
+    // Camera transition or Sun-relative / OrbitControls update
+    const eclipticLonRad = currentEclipticLonDeg * DEG_TO_RAD;
+    if (cameraTransition) {
+      const t =
+        cameraTransition.durationMs <= 0
+          ? 1
+          : clamp((nowMs - cameraTransition.startMs) / cameraTransition.durationMs, 0, 1);
+      const e = easeOutCubic(t);
+
+      const toTarget = tempTarget;
+      const toCamPos =
+        cameraTransition.targetMode === 'orbit'
+          ? (toTarget.set(0, 0, 0), tempOffset.copy(ORBIT_VIEW_POS))
+          : (toTarget.copy(earthPosVec),
+            (() => {
+              const p = getSunRelativeCameraPosition(
+                earthPosVec,
+                currentEclipticLonDeg,
+                userDistance,
+                userElevationRad,
+                userAzimuthOffsetRad,
+              );
+              return tempOffset.set(p.x - earthPosVec.x, p.y - earthPosVec.y, p.z - earthPosVec.z);
+            })());
+
+      const { dist: toDist, elev: toElev, az: toAz } = offsetToSpherical(toCamPos);
+      const dist = cameraTransition.fromDist + (toDist - cameraTransition.fromDist) * e;
+      const elev = cameraTransition.fromElev + (toElev - cameraTransition.fromElev) * e;
+      const az = lerpAngleShortest(cameraTransition.fromAz, toAz, e);
+      const cosElev = Math.cos(elev);
+
+      currentEarthScale =
+        cameraTransition.fromScale + (cameraTransition.toScale - cameraTransition.fromScale) * e;
+      earthOrbitGroup?.scale.setScalar(currentEarthScale);
+
+      isApplyingCamera = true;
+      controls.target.lerpVectors(cameraTransition.fromTarget, toTarget, e);
+      camera.position.set(
+        controls.target.x + Math.cos(az) * cosElev * dist,
+        controls.target.y + Math.sin(elev) * dist,
+        controls.target.z + Math.sin(az) * cosElev * dist,
+      );
+      camera.lookAt(controls.target);
+      isApplyingCamera = false;
+
+      if (t >= 1) {
+        const finishedMode = cameraTransition.targetMode;
+        cameraTransition = null;
+        applyEarthControlsBounds(finishedMode);
+        syncOrbitPropsVisibility();
+      }
+    } else if (currentCameraMode === 'earth') {
+      const interacting = isUserDragging || nowMs < dampingUntilMs;
+      if (interacting) {
+        const deltaLon = eclipticLonRad - prevEclipticLonRad;
+        tempOffset.subVectors(camera.position, prevEarthPos);
+        if (Math.abs(deltaLon) > 1e-6) {
+          // Rotate camera offset around +Y by +deltaLon so Sun stays pinned while dragging/scrubbing
+          const c = Math.cos(deltaLon);
+          const s = Math.sin(deltaLon);
+          const rx = tempOffset.x * c + tempOffset.z * s;
+          const rz = -tempOffset.x * s + tempOffset.z * c;
+          tempOffset.x = rx;
+          tempOffset.z = rz;
+        }
+        isApplyingCamera = true;
+        camera.position.copy(earthPosVec).add(tempOffset);
+        controls.target.copy(earthPosVec);
+        controls.update();
+        isApplyingCamera = false;
+        syncUserOffsetsFromCamera();
+      } else {
+        applySunRelativeCamera();
+      }
+    } else {
+      controls.update();
+    }
+
+    prevEarthPos.copy(earthPosVec);
+    prevEclipticLonRad = eclipticLonRad;
+
+    updateCityHighlightRings(nowMs);
+    renderer.render(scene, camera);
+
+    rafId = requestAnimationFrame(tick);
+  }
+
+  function buildScene(): void {
+    const newScene = new Scene();
+    scene = newScene;
+
+    // Warm Sun core + crisp inner highlight + soft additive radial glow sprite
+    const sunCoreGeo = trackGeometry(new SphereGeometry(1.45, 32, 24));
+    const sunCoreMat = trackMaterial(new MeshBasicMaterial({ color: 0xfbbf24 }));
+    const sunCore = new Mesh(sunCoreGeo, sunCoreMat);
+    newScene.add(sunCore);
+
+    const sunHaloTexture = trackTexture(createSolarHaloTexture());
+    const sunHaloMat = trackMaterial(
+      new SpriteMaterial({
+        map: sunHaloTexture,
+        color: 0xffffff,
+        transparent: true,
+        blending: AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    const sunHalo = new Sprite(sunHaloMat);
+    sunHalo.scale.set(7.2, 7.2, 1);
+    newScene.add(sunHalo);
+
+    // Earth orbit group positioned along the ecliptic (kept first Group child on scene)
+    earthOrbitGroup = new Group();
+    newScene.add(earthOrbitGroup);
+
+    // Orbital ring and equinox/solstice markers (hidden in Earth close-up mode)
+    orbitPropsGroup = new Group();
+    newScene.add(orbitPropsGroup);
+
+    // Orbital ring at ORBIT_RADIUS
+    const orbitPositions = new Float32Array(ORBIT_SEGMENTS * 3);
+    for (let i = 0; i < ORBIT_SEGMENTS; i += 1) {
+      const angle = (TWO_PI * i) / ORBIT_SEGMENTS;
+      const idx = i * 3;
+      orbitPositions[idx] = Math.sin(angle) * ORBIT_RADIUS;
+      orbitPositions[idx + 1] = 0;
+      orbitPositions[idx + 2] = Math.cos(angle) * ORBIT_RADIUS;
+    }
+    const orbitGeo = trackGeometry(new BufferGeometry());
+    orbitGeo.setAttribute('position', new Float32BufferAttribute(orbitPositions, 3));
+    const orbitMat = trackMaterial(
+      new LineBasicMaterial({ color: 0x94a3b8, transparent: true, opacity: 0.34 }),
+    );
+    orbitPropsGroup.add(new LineLoop(orbitGeo, orbitMat));
+
+    // Four equinox/solstice markers on the orbit ring
+    const markerGeo = trackGeometry(new SphereGeometry(0.24, 16, 12));
+    const markerRingGeo = trackGeometry(new RingGeometry(0.34, 0.44, 24));
+    markerRingGeo.rotateX(-Math.PI / 2);
+    const solsticeMat = trackMaterial(new MeshBasicMaterial({ color: 0xfbbf24 }));
+    const equinoxMat = trackMaterial(new MeshBasicMaterial({ color: 0x93c5fd }));
+    const solsticeRingMat = trackMaterial(
+      new MeshBasicMaterial({
+        color: 0xfbbf24,
+        side: DoubleSide,
+        transparent: true,
+        opacity: 0.48,
+        depthWrite: false,
+      }),
+    );
+    const equinoxRingMat = trackMaterial(
+      new MeshBasicMaterial({
+        color: 0x93c5fd,
+        side: DoubleSide,
+        transparent: true,
+        opacity: 0.45,
+        depthWrite: false,
+      }),
+    );
+
+    for (const marker of SNAP_MARKERS) {
+      const isSolstice = marker.id === 'jun-solstice' || marker.id === 'dec-solstice';
+      const pos = getEarthOrbitPosition(marker.eclipticLonDeg, ORBIT_RADIUS);
+      const node = new Mesh(markerGeo, isSolstice ? solsticeMat : equinoxMat);
+      node.position.set(pos.x, pos.y, pos.z);
+      orbitPropsGroup.add(node);
+
+      const halo = new Mesh(markerRingGeo, isSolstice ? solsticeRingMat : equinoxRingMat);
+      halo.position.set(pos.x, pos.y + 0.01, pos.z);
+      orbitPropsGroup.add(halo);
+    }
+    syncOrbitPropsVisibility();
+
+    // Lighting: strong directional sunlight from Sun + cool indigo ambient fill
+    sunLight = new DirectionalLight(0xfff6e5, 2.9);
+    newScene.add(sunLight);
+    newScene.add(sunLight.target);
+
+    const ambient = new AmbientLight(0x4c6696, 0.48);
+    newScene.add(ambient);
+
+    // Vertical 0° reference line (dashed)
+    const refGeo = trackGeometry(new BufferGeometry());
+    refGeo.setAttribute(
+      'position',
+      new Float32BufferAttribute([0, -2.45, 0, 0, 2.45, 0], 3),
+    );
+    const refMat = trackMaterial(
+      new LineDashedMaterial({
+        color: 0xe2e8f0,
+        transparent: true,
+        opacity: 0.48,
+        dashSize: 0.16,
+        gapSize: 0.12,
+      }),
+    );
+    const refLine = new Line(refGeo, refMat);
+    refLine.computeLineDistances();
+    earthOrbitGroup.add(refLine);
+
+    // Tilt-angle arc in world XY plane from +Y to tilted North Pole direction
+    const arcPositions = new Float32Array((TILT_ARC_SEGMENTS + 1) * 3);
+    const arcGeo = trackGeometry(new BufferGeometry());
+    tiltArcAttr = new Float32BufferAttribute(arcPositions, 3);
+    arcGeo.setAttribute('position', tiltArcAttr);
+    const arcMat = trackMaterial(
+      new LineBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.92 }),
+    );
+    tiltArcLine = new Line(arcGeo, arcMat);
+    tiltArcLine.frustumCulled = false;
+    earthOrbitGroup.add(tiltArcLine);
+    updateTiltArc(currentTiltRad);
+
+    // Subtle atmospheric rim halo (back-side Fresnel shader occluded cleanly by opaque Earth)
+    const atmoGeo = trackGeometry(new SphereGeometry(EARTH_RADIUS * 1.12, 48, 32));
+    const atmoMat = trackMaterial(
+      new ShaderMaterial({
+        side: BackSide,
+        transparent: true,
+        blending: AdditiveBlending,
+        depthWrite: false,
+        uniforms: {
+          uColor: { value: new Vector3(0.376, 0.647, 0.98) },
+        },
+        vertexShader: `
+          varying vec3 vNormal;
+          varying vec3 vViewPos;
+          void main() {
+            vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+            vViewPos = -mvPosition.xyz;
+            vNormal = normalize(normalMatrix * normal);
+            gl_Position = projectionMatrix * mvPosition;
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 uColor;
+          varying vec3 vNormal;
+          varying vec3 vViewPos;
+          void main() {
+            float edge = clamp(-dot(normalize(vNormal), normalize(vViewPos)) / 0.46, 0.0, 1.0);
+            float glow = pow(edge, 2.4) * 0.58;
+            gl_FragColor = vec4(uColor, glow);
+          }
+        `,
+      }),
+    );
+    earthOrbitGroup.add(new Mesh(atmoGeo, atmoMat));
+
+    // Tilted axial group: rotation.z = +currentTiltRad matches (-sin(t), cos(t), 0) North Pole
+    tiltGroup = new Group();
+    tiltGroup.rotation.z = currentTiltRad;
+    earthOrbitGroup.add(tiltGroup);
+
+    // Axial rod with crisp metallic/ivory pole tips
+    const rodGeo = trackGeometry(new CylinderGeometry(0.036, 0.036, 4.5, 16));
+    const rodMat = trackMaterial(
+      new MeshStandardMaterial({
+        color: 0xe2e8f0,
+        roughness: 0.35,
+        metalness: 0.65,
+        emissive: 0x334155,
+        emissiveIntensity: 0.55,
+      }),
+    );
+    tiltGroup.add(new Mesh(rodGeo, rodMat));
+
+    const northCapGeo = trackGeometry(new SphereGeometry(0.11, 16, 12));
+    const northCapMat = trackMaterial(new MeshBasicMaterial({ color: 0xfde68a }));
+    const northCap = new Mesh(northCapGeo, northCapMat);
+    northCap.position.set(0, 2.28, 0);
+    tiltGroup.add(northCap);
+
+    const southCapGeo = trackGeometry(new SphereGeometry(0.085, 16, 12));
+    const southCapMat = trackMaterial(new MeshBasicMaterial({ color: 0x93c5fd }));
+    const southCap = new Mesh(southCapGeo, southCapMat);
+    southCap.position.set(0, -2.26, 0);
+    tiltGroup.add(southCap);
+
+    // Spinning Earth group
+    spinGroup = new Group();
+    tiltGroup.add(spinGroup);
+
+    // Base Earth sphere with procedural equirectangular canvas texture
+    const baseCanvas = document.createElement('canvas');
+    drawBaseEarthCanvas(baseCanvas);
+    baseTexture = trackTexture(new CanvasTexture(baseCanvas));
+    baseTexture.colorSpace = SRGBColorSpace;
+    const earthGeo = trackGeometry(new SphereGeometry(EARTH_RADIUS, 48, 32));
+    const earthMat = trackMaterial(
+      new MeshStandardMaterial({
+        map: baseTexture,
+        roughness: 0.85,
+        metalness: 0.05,
+      }),
+    );
+    spinGroup.add(new Mesh(earthGeo, earthMat));
+
+    // Climate bands overlay sphere (redrawn only on tilt/visibility change)
+    climateCanvas = document.createElement('canvas');
+    drawClimateBandsCanvas(climateCanvas, targetTiltDeg, false);
+    climateTexture = trackTexture(new CanvasTexture(climateCanvas));
+    climateTexture.colorSpace = SRGBColorSpace;
+    const climateGeo = trackGeometry(new SphereGeometry(EARTH_RADIUS * 1.008, 48, 32));
+    const climateMat = trackMaterial(
+      new MeshStandardMaterial({
+        map: climateTexture,
+        emissive: 0xffffff,
+        emissiveMap: climateTexture,
+        emissiveIntensity: 0.14,
+        transparent: true,
+        depthWrite: false,
+        roughness: 0.88,
+        metalness: 0,
+      }),
+    );
+    climateMesh = new Mesh(climateGeo, climateMat);
+    climateMesh.visible = false;
+    spinGroup.add(climateMesh);
+
+    // Raised, high-contrast city pins with selection ring
+    const stemGeo = trackGeometry(new CylinderGeometry(0.018, 0.018, 0.13, 8));
+    const stemMat = trackMaterial(new MeshBasicMaterial({ color: 0xf8fafc }));
+    const headGeo = trackGeometry(new SphereGeometry(0.068, 16, 12));
+    const anchorGeo = trackGeometry(new SphereGeometry(0.036, 12, 8));
+    const ringGeo = trackGeometry(new RingGeometry(0.095, 0.145, 28));
+    ringGeo.rotateX(-Math.PI / 2);
+
+    const outward = new Vector3();
+    for (const city of CITIES) {
+      const p = latLonToSpherePoint(city.lat, city.lon, EARTH_RADIUS * 1.015);
+      const pinGroup = new Group();
+      pinGroup.position.set(p.x, p.y, p.z);
+      outward.set(p.x, p.y, p.z).normalize();
+      pinGroup.quaternion.setFromUnitVectors(UP_AXIS, outward);
+
+      const accent = CITY_ACCENTS[city.id];
+      const accentMat = trackMaterial(new MeshBasicMaterial({ color: accent }));
+
+      const anchor = new Mesh(anchorGeo, accentMat);
+      pinGroup.add(anchor);
+
+      const stem = new Mesh(stemGeo, stemMat);
+      stem.position.set(0, 0.065, 0);
+      pinGroup.add(stem);
+
+      const head = new Mesh(headGeo, accentMat);
+      head.position.set(0, 0.145, 0);
+      pinGroup.add(head);
+
+      const highlightMat = trackMaterial(
+        new MeshBasicMaterial({
+          color: accent,
+          side: DoubleSide,
+          transparent: true,
+          opacity: 0.9,
+          depthWrite: false,
+        }),
+      );
+      const highlightRing = new Mesh(ringGeo, highlightMat);
+      highlightRing.position.set(0, 0.02, 0);
+      highlightRing.visible = false;
+      pinGroup.add(highlightRing);
+
+      spinGroup.add(pinGroup);
+      cityPins.set(city.id, {
+        cityId: city.id,
+        lonDeg: city.lon,
+        highlightRing,
+        highlightMat,
+      });
+    }
+
+    applySunAndEarthPosition();
+    prevEarthPos.copy(earthPosVec);
+    prevEclipticLonRad = currentEclipticLonDeg * DEG_TO_RAD;
+  }
+
+  return {
+    mount(container: HTMLElement): void {
+      if (containerEl) {
+        this.dispose();
+      }
+      disposed = false;
+      contextLost = false;
+      containerEl = container;
+
+      const width = Math.max(1, container.clientWidth);
+      const height = Math.max(1, container.clientHeight);
+
+      renderer = new WebGLRenderer({
+        antialias: true,
+        alpha: true,
+        powerPreference: 'high-performance',
+      });
+      renderer.setClearColor(0x000000, 0);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setSize(width, height, false);
+      renderer.outputColorSpace = SRGBColorSpace;
+
+      const canvas = renderer.domElement;
+      canvas.style.width = '100%';
+      canvas.style.height = '100%';
+      canvas.style.display = 'block';
+      canvas.setAttribute('aria-hidden', 'true');
+      canvas.addEventListener('webglcontextlost', handleContextLost, false);
+      container.appendChild(canvas);
+
+      camera = new PerspectiveCamera(50, width / height, 0.1, 160);
+      controls = new OrbitControls(camera, canvas);
+      controls.enablePan = false;
+      controls.enableDamping = true;
+      controls.dampingFactor = 0.08;
+      applyEarthControlsBounds(currentCameraMode);
+      controls.addEventListener('start', handleControlsStart);
+      controls.addEventListener('end', handleControlsEnd);
+      controls.addEventListener('change', handleControlsChange);
+
+      buildScene();
+      if (currentCameraMode === 'orbit') {
+        isApplyingCamera = true;
+        controls.target.set(0, 0, 0);
+        camera.position.copy(ORBIT_VIEW_POS);
+        camera.lookAt(0, 0, 0);
+        controls.update();
+        isApplyingCamera = false;
+      } else {
+        applySunRelativeCamera();
+      }
+
+      if (typeof ResizeObserver === 'function') {
+        resizeObserver = new ResizeObserver(() => {
+          resizeToContainer();
+        });
+        resizeObserver.observe(container);
+      }
+
+      lastFrameMs = 0;
+      rafId = requestAnimationFrame(tick);
+    },
+
+    update(state: AppState, astronomy: AstronomySnapshot): void {
+      if (disposed || contextLost) {
+        return;
+      }
+
+      const nowMs = performance.now();
+      reducedMotion = state.reducedMotion;
+      selectedCity = state.selectedCity;
+
+      // Update orbital position & Sun direction
+      currentEclipticLonDeg = astronomy.eclipticLonDeg;
+      applySunAndEarthPosition();
+
+      // Update tilt angle with 350ms ease-out transition (instant when reducedMotion or first update)
+      const desiredTiltRad = state.tiltDeg * DEG_TO_RAD;
+      if (state.tiltDeg !== targetTiltDeg || !hasReceivedState) {
+        targetTiltDeg = state.tiltDeg;
+        if (reducedMotion || !hasReceivedState) {
+          tiltTransition = null;
+          currentTiltRad = desiredTiltRad;
+          if (tiltGroup) {
+            tiltGroup.rotation.z = currentTiltRad;
+          }
+          updateTiltArc(currentTiltRad);
+        } else {
+          tiltTransition = {
+            fromRad: currentTiltRad,
+            toRad: desiredTiltRad,
+            startMs: nowMs,
+            durationMs: TILT_TRANSITION_MS,
+          };
+        }
+      }
+
+      // Redraw climate bands canvas only when tiltDeg or visibility changes
+      if (
+        climateCanvas &&
+        climateTexture &&
+        climateMesh &&
+        (lastClimateTilt !== state.tiltDeg || lastClimateVisible !== state.showClimateBands)
+      ) {
+        drawClimateBandsCanvas(climateCanvas, state.tiltDeg, state.showClimateBands);
+        climateTexture.needsUpdate = true;
+        climateMesh.visible = state.showClimateBands;
+        lastClimateTilt = state.tiltDeg;
+        lastClimateVisible = state.showClimateBands;
+      }
+
+      // Handle camera mode switch with 600ms ease-out transition (instant when reducedMotion)
+      if (!hasReceivedState || state.cameraMode !== currentCameraMode) {
+        startCameraModeTransition(state.cameraMode, nowMs);
+      }
+
+      // On first state sync, anchor prev tracking so subsequent frames compute exact deltas
+      if (!hasReceivedState) {
+        prevEarthPos.copy(earthPosVec);
+        prevEclipticLonRad = currentEclipticLonDeg * DEG_TO_RAD;
+      }
+
+      hasReceivedState = true;
+      syncOrbitPropsVisibility();
+      updateCityHighlightRings(nowMs);
+    },
+
+    focusCity(cityId: CityId): void {
+      if (disposed || contextLost || !spinGroup) {
+        return;
+      }
+      const entry = cityPins.get(cityId);
+      if (!entry) {
+        return;
+      }
+      selectedCity = cityId;
+      const targetSpin = getTargetSpinForCity(entry.lonDeg, currentEclipticLonDeg);
+      if (reducedMotion) {
+        spinTransition = null;
+        spinGroup.rotation.y = targetSpin;
+      } else {
+        spinTransition = {
+          fromRad: spinGroup.rotation.y,
+          toRad: targetSpin,
+          startMs: performance.now(),
+          durationMs: CITY_FOCUS_MS,
+        };
+      }
+      updateCityHighlightRings(performance.now());
+    },
+
+    dispose(): void {
+      if (disposed) {
+        return;
+      }
+      disposed = true;
+
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+
+      if (resizeObserver) {
+        resizeObserver.disconnect();
+        resizeObserver = null;
+      }
+
+      if (controls) {
+        controls.removeEventListener('start', handleControlsStart);
+        controls.removeEventListener('end', handleControlsEnd);
+        controls.removeEventListener('change', handleControlsChange);
+        controls.dispose();
+        controls = null;
+      }
+
+      if (renderer) {
+        const canvas = renderer.domElement;
+        canvas.removeEventListener('webglcontextlost', handleContextLost, false);
+        renderer.dispose();
+        try {
+          renderer.forceContextLoss?.();
+        } catch {
+          // Ignore environments where forceContextLoss is unavailable or throws.
+        }
+        if (canvas.parentNode) {
+          canvas.parentNode.removeChild(canvas);
+        }
+        renderer = null;
+      }
+
+      for (const geo of disposableGeometries) {
+        geo.dispose();
+      }
+      disposableGeometries.length = 0;
+
+      for (const mat of disposableMaterials) {
+        mat.dispose();
+      }
+      disposableMaterials.length = 0;
+
+      for (const tex of disposableTextures) {
+        tex.dispose();
+      }
+      disposableTextures.length = 0;
+
+      cityPins.clear();
+      scene = null;
+      camera = null;
+      orbitPropsGroup = null;
+      earthOrbitGroup = null;
+      tiltGroup = null;
+      spinGroup = null;
+      climateMesh = null;
+      sunLight = null;
+      tiltArcLine = null;
+      tiltArcAttr = null;
+      baseTexture = null;
+      climateTexture = null;
+      climateCanvas = null;
+      containerEl = null;
+      lastFrameMs = 0;
+      currentEclipticLonDeg = 270;
+      prevEclipticLonRad = 270 * DEG_TO_RAD;
+      prevEarthPos.set(0, 0, 0);
+      earthPosVec.set(0, 0, 0);
+      currentTiltRad = 23.5 * DEG_TO_RAD;
+      targetTiltDeg = 23.5;
+      lastClimateTilt = null;
+      lastClimateVisible = null;
+      currentCameraMode = 'earth';
+      currentEarthScale = 1;
+      userDistance = EARTH_DEFAULT_DISTANCE;
+      userElevationRad = EARTH_DEFAULT_ELEVATION_RAD;
+      userAzimuthOffsetRad = 0;
+      isUserDragging = false;
+      isApplyingCamera = false;
+      dampingUntilMs = 0;
+      hasReceivedState = false;
+      tiltTransition = null;
+      spinTransition = null;
+      cameraTransition = null;
+    },
+  };
+}

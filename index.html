@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b1120" />
+    <title>Earth Seasons: Interactive Axial Tilt Explorer</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="app-header">
+        <div class="app-brand">
+          <h1 class="app-title">Earth Seasons</h1>
+        </div>
+        <div id="top-controls" class="app-top-controls"></div>
+        <button id="why-trigger" class="why-trigger" type="button">Why I built this</button>
+      </header>
+
+      <main class="app-main">
+        <section id="stage" class="stage" aria-label="Interactive Earth axial tilt visualization">
+          <div class="stage__canvas">
+            <div id="stage-2d" class="stage__layer stage__layer--2d"></div>
+            <div id="stage-3d" class="stage__layer stage__layer--3d"></div>
+            <svg
+              id="stage-3d-rays"
+              class="stage__rays"
+              viewBox="0 0 112 420"
+              preserveAspectRatio="xMinYMid meet"
+              aria-hidden="true"
+            >
+              <defs>
+                <linearGradient id="stage-3d-ray-grad" gradientUnits="userSpaceOnUse" x1="16" y1="0" x2="87" y2="0">
+                  <stop offset="0%" class="stage__ray-stop-start" />
+                  <stop offset="75%" class="stage__ray-stop-mid" />
+                  <stop offset="100%" class="stage__ray-stop-end" />
+                </linearGradient>
+              </defs>
+              <g class="stage__ray-outer">
+                <line x1="16" y1="114" x2="78" y2="114" class="stage__ray-line" />
+                <polygon points="77,109.5 87,114 77,118.5" class="stage__ray-head" />
+              </g>
+              <g class="stage__ray-inner">
+                <line x1="16" y1="162" x2="78" y2="162" class="stage__ray-line" />
+                <polygon points="77,157.5 87,162 77,166.5" class="stage__ray-head" />
+              </g>
+              <g class="stage__ray-center">
+                <line x1="16" y1="210" x2="78" y2="210" class="stage__ray-line stage__ray-line--center" />
+                <polygon points="77,205.5 87,210 77,214.5" class="stage__ray-head" />
+              </g>
+              <g class="stage__ray-inner">
+                <line x1="16" y1="258" x2="78" y2="258" class="stage__ray-line" />
+                <polygon points="77,253.5 87,258 77,262.5" class="stage__ray-head" />
+              </g>
+              <g class="stage__ray-outer">
+                <line x1="16" y1="306" x2="78" y2="306" class="stage__ray-line" />
+                <polygon points="77,301.5 87,306 77,310.5" class="stage__ray-head" />
+              </g>
+            </svg>
+          </div>
+          <div id="stage-hud" class="stage__hud-slot"></div>
+          <div id="band-legend" class="stage__legend-slot"></div>
+        </section>
+
+        <aside class="app-sidebar" aria-label="Orbital overview and city daylight comparison">
+          <div id="minimap-slot" class="sidebar__minimap"></div>
+          <div id="city-panel" class="sidebar__cities"></div>
+        </aside>
+      </main>
+
+      <footer id="scrubber-slot" class="app-footer"></footer>
+      <div id="why-drawer-slot"></div>
+      <div id="live-region" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
