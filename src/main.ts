@@ -22,6 +22,7 @@ const LIVE_CLOCK_INTERVAL_MS = 30_000;
 export interface Renderer3dFactoryOptions {
   onContextLost?: () => void;
   onSunLeftAlignedChange?: (aligned: boolean) => void;
+  onViewOffDefaultChange?: (offDefault: boolean) => void;
 }
 
 export interface BootDeps {
@@ -49,7 +50,9 @@ export function bootApp(
   const stageEl = requireElement<HTMLElement>(root, '#stage');
   const stage2dEl = requireElement<HTMLElement>(root, '#stage-2d');
   const stage3dEl = requireElement<HTMLElement>(root, '#stage-3d');
-  const stage3dRaysEl = root.querySelector<SVGElement>('#stage-3d-rays');
+  const stage3dRaysEl = root.querySelector<HTMLElement>('#stage-3d-rays');
+  const resetViewBtnEl = root.querySelector<HTMLButtonElement>('#reset-view-btn');
+  const orbitBadgesEl = root.querySelector<HTMLElement>('#orbit-badges');
   const stageHudEl = requireElement<HTMLElement>(root, '#stage-hud');
   const bandLegendEl = requireElement<HTMLElement>(root, '#band-legend');
   const minimapSlotEl = requireElement<HTMLElement>(root, '#minimap-slot');
@@ -74,6 +77,7 @@ export function bootApp(
   let renderer3dFactory: ((opts: Renderer3dFactoryOptions) => EarthRenderer) | null = null;
   let is3dActive = false;
   let sunLeftAligned = true;
+  let is3dViewOffDefault = false;
   let loadInFlight = false;
   let isTicking = false;
   let rafId: number | null = null;
@@ -152,27 +156,88 @@ export function bootApp(
   );
   const minimapUi = mountMinimap(minimapSlotEl, store);
   const citySearchUi = citySearchSlotEl ? mountCitySearch(citySearchSlotEl, store) : null;
-  const cityPanelUi = mountCityPanel(cityPanelEl, store, (cityId) => {
-    getActiveRenderer().focusCity(cityId);
-  });
+  function findCityCardButton(cityId: string | null): HTMLButtonElement | null {
+    const buttons = cityPanelEl.querySelectorAll<HTMLButtonElement>('[data-city-card]');
+    if (cityId) {
+      for (const btn of buttons) {
+        if (!btn.hidden && !btn.disabled && btn.getAttribute('data-city-card') === cityId) {
+          return btn;
+        }
+      }
+    }
+    for (const btn of buttons) {
+      if (!btn.hidden && !btn.disabled) {
+        return btn;
+      }
+    }
+    return null;
+  }
+
+  function moveFocusFromResetView(preferredCityId?: string | null): void {
+    if (!resetViewBtnEl || document.activeElement !== resetViewBtnEl) {
+      return;
+    }
+    const target =
+      findCityCardButton(preferredCityId ?? store.getState().selectedCity) ??
+      topControlsEl.querySelector<HTMLButtonElement>('[data-render-mode]:not([disabled])') ??
+      topControlsEl.querySelector<HTMLButtonElement>('button:not([disabled])') ??
+      whyTriggerEl;
+    target?.focus({ preventScroll: true });
+  }
+
+  function handleResetView(): void {
+    const prevSelectedId = store.getState().selectedCity;
+    if (resetViewBtnEl && document.activeElement === resetViewBtnEl) {
+      moveFocusFromResetView(prevSelectedId);
+    }
+    store.selectCity(null);
+    if (is3dActive) {
+      renderer3d?.resetView?.();
+    }
+  }
+
+  resetViewBtnEl?.addEventListener('click', handleResetView);
+
+  const cityPanelUi = mountCityPanel(
+    cityPanelEl,
+    store,
+    (cityId) => {
+      getActiveRenderer().focusCity(cityId);
+    },
+    handleResetView,
+  );
   const scrubberUi = mountScrubber(scrubberSlotEl, store);
   const timeControlUi = timeControlSlotEl ? mountTimeControl(timeControlSlotEl, store) : null;
   const whyDrawerUi = mountWhyDrawer(whyDrawerSlotEl, whyTriggerEl, store);
 
   function syncStageLayers(cameraMode: AppState['cameraMode']): void {
     const showSunRays = is3dActive && cameraMode === 'earth' && sunLeftAligned;
+    const showOrbitBadges = is3dActive && cameraMode === 'orbit';
+    const showResetView =
+      (!is3dActive || cameraMode === 'earth') &&
+      (is3dViewOffDefault || store.getState().selectedCity !== null);
     stageEl.classList.toggle('stage-3d-ready', is3dActive);
     stage2dEl.classList.toggle('stage-layer--hidden', is3dActive);
-    stageEl.classList.toggle('stage-orbit-view', is3dActive && cameraMode === 'orbit');
+    stageEl.classList.toggle('stage-orbit-view', showOrbitBadges);
     stageEl.classList.toggle('stage-sun-rays-hidden', !showSunRays);
     if (stage3dRaysEl) {
       stage3dRaysEl.setAttribute('data-visible', String(showSunRays));
+    }
+    if (resetViewBtnEl) {
+      if (!showResetView && document.activeElement === resetViewBtnEl) {
+        moveFocusFromResetView();
+      }
+      resetViewBtnEl.hidden = !showResetView;
+    }
+    if (orbitBadgesEl) {
+      orbitBadgesEl.hidden = !showOrbitBadges;
     }
   }
 
   function teardown3d(): void {
     is3dActive = false;
     sunLeftAligned = true;
+    is3dViewOffDefault = false;
     syncStageLayers(store.getState().cameraMode);
     if (renderer3d) {
       renderer3d.dispose();
@@ -211,6 +276,15 @@ export function bootApp(
               return;
             }
             sunLeftAligned = aligned;
+            if (is3dActive) {
+              syncStageLayers(store.getState().cameraMode);
+            }
+          },
+          onViewOffDefaultChange: (offDefault) => {
+            if (disposed) {
+              return;
+            }
+            is3dViewOffDefault = offDefault;
             if (is3dActive) {
               syncStageLayers(store.getState().cameraMode);
             }
@@ -419,6 +493,7 @@ export function bootApp(
     stopLiveClockTimer();
     stopWatchingReducedMotion();
     unsubscribe();
+    resetViewBtnEl?.removeEventListener('click', handleResetView);
     teardown3d();
     svg2dRenderer.dispose();
     controlsUi.dispose();

@@ -19,6 +19,9 @@ describe('2D SVG Earth renderer', () => {
 
     expect(container.querySelector('svg[data-renderer="2d"]')).not.toBeNull();
     expect(container.querySelector('[data-part="sun-rays"]')).not.toBeNull();
+    const sunLabel = container.querySelector('[data-part="sun-rays"] [data-part="sun-label"]');
+    expect(sunLabel).not.toBeNull();
+    expect(sunLabel?.textContent?.trim()).toBe('Sun');
     const rayGrad = container.querySelector('linearGradient[id$="ray-grad"]');
     expect(rayGrad).not.toBeNull();
     expect(rayGrad?.getAttribute('gradientUnits')).toBe('userSpaceOnUse');

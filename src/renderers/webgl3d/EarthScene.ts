@@ -31,7 +31,7 @@ import {
 } from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { getCityById } from '../../data/worldCities';
-import { SNAP_MARKERS } from '../../engine/astronomy';
+import { DEFAULT_UTC_HOURS, SNAP_MARKERS, getEclipticLongitudeDeg } from '../../engine/astronomy';
 import type {
   AppState,
   AstronomySnapshot,
@@ -70,12 +70,15 @@ const EARTH_MAX_ELEVATION_RAD = 1.15;
 const ORBIT_VIEW_POS = new Vector3(0, 14.5, 22);
 const ORBIT_MIN_DISTANCE = 12;
 const ORBIT_MAX_DISTANCE = 42;
-const ORBIT_EARTH_SCALE = 1.55;
+const ORBIT_EARTH_SCALE = 1.25;
+const SUN_RADIUS = 2.6;
+const SUN_HALO_SCALE = 11.5;
 
 const TILT_TRANSITION_MS = 350;
 const UTC_SPIN_TRANSITION_MS = 120;
 const CAMERA_TRANSITION_MS = 600;
 const CITY_FOCUS_MS = 450;
+const RESET_VIEW_MS = 450;
 const DAMPING_SETTLE_MS = 450;
 const DISCRETE_UTC_JUMP_HOURS = 0.25;
 
@@ -83,6 +86,17 @@ const TILT_ARC_RADIUS = 2.02;
 const TILT_ARC_SEGMENTS = 24;
 const ORBIT_SEGMENTS = 96;
 const SUN_LEFT_ALIGN_TOLERANCE_RAD = 0.35;
+const VIEW_OFF_DEFAULT_ANGLE_TOL_RAD = 0.08;
+const VIEW_OFF_DEFAULT_DIST_TOL = 0.35;
+const LABEL_BACK_HEMISPHERE_DOT = -0.08;
+const NORTH_POLE_COLOR = 0xe2e8f0;
+const SOUTH_POLE_COLOR = 0xcbd5e1;
+const PERIHELION_DAY_OF_YEAR = 2;
+const APHELION_DAY_OF_YEAR = 184;
+const ORBIT_LABEL_OFFSET_SOLSTICE = 2.55;
+const ORBIT_LABEL_OFFSET_MAR = 1.25;
+const ORBIT_LABEL_OFFSET_SEP = 1.35;
+const ORBIT_LABEL_OFFSET_INNER = 2.65;
 
 const PIN_SLOT_COLORS = [0xfbbf24, 0x38bdf8, 0xfb923c, 0xa78bfa] as const;
 
@@ -129,6 +143,20 @@ interface CityPinEntry {
   accentMat: MeshBasicMaterial;
   highlightRing: Mesh;
   highlightMat: MeshBasicMaterial;
+  labelEl: HTMLDivElement | null;
+}
+
+interface OrbitLabelEntry {
+  el: HTMLDivElement;
+  worldPos: Vector3;
+}
+
+interface ViewResetTransition {
+  fromAzRad: number;
+  fromElevRad: number;
+  fromDist: number;
+  startMs: number;
+  durationMs: number;
 }
 
 interface TiltTransition {
@@ -155,6 +183,7 @@ interface AzimuthTransition {
 export interface Webgl3dRendererOptions {
   onContextLost?: () => void;
   onSunLeftAlignedChange?: (aligned: boolean) => void;
+  onViewOffDefaultChange?: (offDefault: boolean) => void;
   loadSatelliteTextures?: () => Promise<{ day: Texture; night: Texture }>;
 }
 
@@ -289,12 +318,21 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
   let satelliteLoadFailed = false;
 
   let currentEclipticLonDeg = 270;
-  let currentUtcHours = 2;
+  let currentUtcHours = DEFAULT_UTC_HOURS;
   let prevEclipticLonRad = 270 * DEG_TO_RAD;
   const prevEarthPos = new Vector3();
   const earthPosVec = new Vector3();
   const tempOffset = new Vector3();
   const tempTarget = new Vector3();
+  const tempWorldPos = new Vector3();
+  const tempWorldNormal = new Vector3();
+  const tempToCam = new Vector3();
+  const tempLabelPos = new Vector3();
+
+  let labelsEl: HTMLDivElement | null = null;
+  let northPoleLabelEl: HTMLDivElement | null = null;
+  let southPoleLabelEl: HTMLDivElement | null = null;
+  const orbitLabelEntries: OrbitLabelEntry[] = [];
 
   let currentTiltRad = 23.5 * DEG_TO_RAD;
   let targetTiltDeg: TiltAngle = 23.5;
@@ -311,6 +349,7 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
   let userElevationRad = EARTH_DEFAULT_ELEVATION_RAD;
   let userAzimuthOffsetRad = 0;
   let lastSunLeftAligned: boolean | null = null;
+  let lastViewOffDefault: boolean | null = null;
 
   let isUserDragging = false;
   let isApplyingCamera = false;
@@ -319,6 +358,7 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
   let tiltTransition: TiltTransition | null = null;
   let spinTransition: SpinTransition | null = null;
   let azimuthTransition: AzimuthTransition | null = null;
+  let viewResetTransition: ViewResetTransition | null = null;
   let cameraTransition: CameraTransition | null = null;
 
   function trackGeometry<T extends BufferGeometry>(geo: T): T {
@@ -364,6 +404,19 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
     tiltArcAttr.needsUpdate = true;
   }
 
+  function syncViewOffDefault(): void {
+    const offDefault =
+      currentCameraMode === 'earth' &&
+      cameraTransition === null &&
+      (Math.abs(normalizeAngleRad(userAzimuthOffsetRad)) > VIEW_OFF_DEFAULT_ANGLE_TOL_RAD ||
+        Math.abs(userElevationRad - EARTH_DEFAULT_ELEVATION_RAD) > VIEW_OFF_DEFAULT_ANGLE_TOL_RAD ||
+        Math.abs(userDistance - EARTH_DEFAULT_DISTANCE) > VIEW_OFF_DEFAULT_DIST_TOL);
+    if (offDefault !== lastViewOffDefault) {
+      lastViewOffDefault = offDefault;
+      opts?.onViewOffDefaultChange?.(offDefault);
+    }
+  }
+
   function syncSunLeftAligned(): void {
     const aligned =
       currentCameraMode === 'earth' &&
@@ -372,6 +425,112 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
     if (aligned !== lastSunLeftAligned) {
       lastSunLeftAligned = aligned;
       opts?.onSunLeftAlignedChange?.(aligned);
+    }
+    syncViewOffDefault();
+  }
+
+  function hideLabel(el: HTMLElement | null): void {
+    if (!el) {
+      return;
+    }
+    el.style.opacity = '0';
+    el.setAttribute('data-visible', 'false');
+  }
+
+  function projectToLabel(
+    el: HTMLElement | null,
+    worldPos: Vector3,
+    width: number,
+    height: number,
+  ): void {
+    if (!el || !camera) {
+      return;
+    }
+    tempLabelPos.copy(worldPos).project(camera);
+    if (tempLabelPos.z > 1 || tempLabelPos.z < -1) {
+      hideLabel(el);
+      return;
+    }
+    const x = (tempLabelPos.x * 0.5 + 0.5) * width;
+    const y = (-tempLabelPos.y * 0.5 + 0.5) * height;
+    el.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) translate(-50%, -50%)`;
+    el.style.opacity = '1';
+    el.setAttribute('data-visible', 'true');
+  }
+
+  function updateProjectedLabels(): void {
+    if (!containerEl || !labelsEl || !scene || !camera) {
+      return;
+    }
+    const width = containerEl.clientWidth;
+    const height = containerEl.clientHeight;
+    if (width <= 0 || height <= 0) {
+      return;
+    }
+
+    scene.updateMatrixWorld();
+    camera.updateMatrixWorld();
+
+    if (cameraTransition !== null) {
+      for (const entry of cityPins.values()) {
+        hideLabel(entry.labelEl);
+      }
+      hideLabel(northPoleLabelEl);
+      hideLabel(southPoleLabelEl);
+      for (const entry of orbitLabelEntries) {
+        hideLabel(entry.el);
+      }
+      return;
+    }
+
+    if (currentCameraMode === 'earth') {
+      for (const entry of orbitLabelEntries) {
+        hideLabel(entry.el);
+      }
+
+      for (const entry of cityPins.values()) {
+        if (!entry.labelEl) {
+          continue;
+        }
+        entry.group.getWorldPosition(tempWorldPos);
+        tempWorldNormal.subVectors(tempWorldPos, earthPosVec);
+        if (tempWorldNormal.lengthSq() < 1e-8) {
+          hideLabel(entry.labelEl);
+          continue;
+        }
+        tempWorldNormal.normalize();
+        tempToCam.subVectors(camera.position, tempWorldPos).normalize();
+        if (tempWorldNormal.dot(tempToCam) < LABEL_BACK_HEMISPHERE_DOT) {
+          hideLabel(entry.labelEl);
+          continue;
+        }
+        tempWorldPos.addScaledVector(tempWorldNormal, 0.28);
+        projectToLabel(entry.labelEl, tempWorldPos, width, height);
+      }
+
+      if (tiltGroup) {
+        tempWorldPos.set(0, 2.58, 0);
+        tiltGroup.localToWorld(tempWorldPos);
+        projectToLabel(northPoleLabelEl, tempWorldPos, width, height);
+
+        tempWorldPos.set(0, -2.56, 0);
+        tiltGroup.localToWorld(tempWorldPos);
+        projectToLabel(southPoleLabelEl, tempWorldPos, width, height);
+      } else {
+        hideLabel(northPoleLabelEl);
+        hideLabel(southPoleLabelEl);
+      }
+      return;
+    }
+
+    for (const entry of cityPins.values()) {
+      hideLabel(entry.labelEl);
+    }
+    hideLabel(northPoleLabelEl);
+    hideLabel(southPoleLabelEl);
+
+    for (const entry of orbitLabelEntries) {
+      projectToLabel(entry.el, entry.worldPos, width, height);
     }
   }
 
@@ -460,9 +619,19 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
       dynamicPinsGroup?.remove(entry.group);
       entry.accentMat.dispose();
       entry.highlightMat.dispose();
+      entry.labelEl?.remove();
     }
     cityPins.clear();
     pinnedSignature = '';
+  }
+
+  function createOverlayLabel(className: string, text: string): HTMLDivElement {
+    const el = document.createElement('div');
+    el.className = className;
+    el.textContent = text;
+    el.style.opacity = '0';
+    el.setAttribute('data-visible', 'false');
+    return el;
   }
 
   function syncCityPins(cities: readonly CityConfig[]): void {
@@ -513,6 +682,15 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
       highlightRing.visible = false;
       pinGroup.add(highlightRing);
 
+      let labelEl: HTMLDivElement | null = null;
+      if (labelsEl) {
+        labelEl = createOverlayLabel('stage-3d-label stage-3d-label--city', city.name);
+        labelEl.setAttribute('data-city-label', city.id);
+        labelEl.setAttribute('data-slot-index', String(slotIndex % PIN_SLOT_COLORS.length));
+        labelEl.setAttribute('data-selected', String(city.id === selectedCity));
+        labelsEl.appendChild(labelEl);
+      }
+
       dynamicPinsGroup!.add(pinGroup);
       cityPins.set(city.id, {
         cityId: city.id,
@@ -521,6 +699,7 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
         accentMat,
         highlightRing,
         highlightMat,
+        labelEl,
       });
     });
   }
@@ -635,6 +814,7 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
     dampingUntilMs = 0;
     if (nextMode === 'orbit') {
       azimuthTransition = null;
+      viewResetTransition = null;
     }
     syncOrbitPropsVisibility();
   }
@@ -643,6 +823,7 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
     isUserDragging = true;
     dampingUntilMs = 0;
     azimuthTransition = null;
+    viewResetTransition = null;
     const activeTransition = cameraTransition;
     cameraTransition = null;
     if (activeTransition) {
@@ -697,6 +878,7 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
     for (const entry of cityPins.values()) {
       const isSelected = entry.cityId === selectedCity;
       entry.highlightRing.visible = isSelected;
+      entry.labelEl?.setAttribute('data-selected', String(isSelected));
       if (isSelected) {
         entry.highlightRing.scale.setScalar(pulse);
         entry.highlightMat.opacity = opacity;
@@ -775,6 +957,34 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
               );
         if (t >= 1) {
           azimuthTransition = null;
+        }
+      }
+    }
+
+    // Smooth return to default Sun-left framing via resetView()
+    if (viewResetTransition) {
+      if (currentCameraMode !== 'earth' || cameraTransition) {
+        viewResetTransition = null;
+      } else {
+        const t =
+          viewResetTransition.durationMs <= 0
+            ? 1
+            : clamp((nowMs - viewResetTransition.startMs) / viewResetTransition.durationMs, 0, 1);
+        const e = easeOutCubic(t);
+        if (t >= 1) {
+          userAzimuthOffsetRad = 0;
+          userElevationRad = EARTH_DEFAULT_ELEVATION_RAD;
+          userDistance = EARTH_DEFAULT_DISTANCE;
+          viewResetTransition = null;
+        } else {
+          userAzimuthOffsetRad = normalizeAngleRad(
+            lerpAngleShortest(viewResetTransition.fromAzRad, 0, e),
+          );
+          userElevationRad =
+            viewResetTransition.fromElevRad +
+            (EARTH_DEFAULT_ELEVATION_RAD - viewResetTransition.fromElevRad) * e;
+          userDistance =
+            viewResetTransition.fromDist + (EARTH_DEFAULT_DISTANCE - viewResetTransition.fromDist) * e;
         }
       }
     }
@@ -864,6 +1074,7 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
     syncSunLeftAligned();
     updateCityHighlightRings(nowMs);
     renderer.render(scene, camera);
+    updateProjectedLabels();
 
     rafId = requestAnimationFrame(tick);
   }
@@ -883,9 +1094,10 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
     // Warm Sun core + crisp inner highlight + soft additive radial glow sprite
     sunGroup = new Group();
     sunGroup.name = 'sun-group';
-    const sunCoreGeo = trackGeometry(new SphereGeometry(1.45, 32, 24));
+    const sunCoreGeo = trackGeometry(new SphereGeometry(SUN_RADIUS, 32, 24));
     const sunCoreMat = trackMaterial(new MeshBasicMaterial({ color: 0xfbbf24 }));
     const sunCore = new Mesh(sunCoreGeo, sunCoreMat);
+    sunCore.name = 'sun-core';
     sunGroup.add(sunCore);
 
     const sunHaloTexture = trackTexture(createSolarHaloTexture());
@@ -899,7 +1111,7 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
       }),
     );
     const sunHalo = new Sprite(sunHaloMat);
-    sunHalo.scale.set(7.2, 7.2, 1);
+    sunHalo.scale.set(SUN_HALO_SCALE, SUN_HALO_SCALE, 1);
     sunGroup.add(sunHalo);
     orbitPropsGroup.add(sunGroup);
 
@@ -954,7 +1166,86 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
       const halo = new Mesh(markerRingGeo, isSolstice ? solsticeRingMat : equinoxRingMat);
       halo.position.set(pos.x, pos.y + 0.01, pos.z);
       orbitPropsGroup.add(halo);
+
+      if (labelsEl) {
+        const key = marker.shortLabel.toLowerCase();
+        const outerOffset =
+          key === 'mar'
+            ? ORBIT_LABEL_OFFSET_MAR
+            : key === 'sep'
+              ? ORBIT_LABEL_OFFSET_SEP
+              : ORBIT_LABEL_OFFSET_SOLSTICE;
+        const labelPos = getEarthOrbitPosition(
+          marker.eclipticLonDeg,
+          ORBIT_RADIUS + outerOffset,
+        );
+        const orbitLabel = createOverlayLabel(
+          'stage-3d-label stage-3d-label--orbit',
+          marker.shortLabel,
+        );
+        orbitLabel.setAttribute('data-orbit-label', key);
+        labelsEl.appendChild(orbitLabel);
+        orbitLabelEntries.push({
+          el: orbitLabel,
+          worldPos: new Vector3(labelPos.x, 0.25, labelPos.z),
+        });
+      }
     }
+
+    // Subtle Jan 3 perihelion & Jul 4 aphelion diamond markers on orbital ring
+    const perihelionLonDeg = getEclipticLongitudeDeg(PERIHELION_DAY_OF_YEAR);
+    const aphelionLonDeg = getEclipticLongitudeDeg(APHELION_DAY_OF_YEAR);
+    const apsisGeo = trackGeometry(new SphereGeometry(0.14, 4, 2));
+    const apsisMat = trackMaterial(
+      new MeshBasicMaterial({
+        color: 0xe2e8f0,
+        transparent: true,
+        opacity: 0.72,
+      }),
+    );
+
+    const periPos = getEarthOrbitPosition(perihelionLonDeg, ORBIT_RADIUS);
+    const periMarker = new Mesh(apsisGeo, apsisMat);
+    periMarker.name = 'perihelion-marker';
+    periMarker.position.set(periPos.x, periPos.y, periPos.z);
+    periMarker.rotation.y = Math.PI / 4;
+    orbitPropsGroup.add(periMarker);
+
+    const aphPos = getEarthOrbitPosition(aphelionLonDeg, ORBIT_RADIUS);
+    const aphMarker = new Mesh(apsisGeo, apsisMat);
+    aphMarker.name = 'aphelion-marker';
+    aphMarker.position.set(aphPos.x, aphPos.y, aphPos.z);
+    aphMarker.rotation.y = Math.PI / 4;
+    orbitPropsGroup.add(aphMarker);
+
+    if (labelsEl) {
+      const periLabel = createOverlayLabel(
+        'stage-3d-label stage-3d-label--apsis',
+        'Jan 3 closest',
+      );
+      periLabel.setAttribute('data-orbit-label', 'perihelion');
+      labelsEl.appendChild(periLabel);
+      orbitLabelEntries.push({
+        el: periLabel,
+        worldPos: new Vector3(periPos.x + 2.2, 0.4, periPos.z + 2.6),
+      });
+
+      const aphLabelPos = getEarthOrbitPosition(
+        aphelionLonDeg,
+        ORBIT_RADIUS - ORBIT_LABEL_OFFSET_INNER,
+      );
+      const aphLabel = createOverlayLabel(
+        'stage-3d-label stage-3d-label--apsis',
+        'Jul 4 farthest',
+      );
+      aphLabel.setAttribute('data-orbit-label', 'aphelion');
+      labelsEl.appendChild(aphLabel);
+      orbitLabelEntries.push({
+        el: aphLabel,
+        worldPos: new Vector3(aphLabelPos.x, 0.4, aphLabelPos.z),
+      });
+    }
+
     syncOrbitPropsVisibility();
 
     // Lighting: strong directional sunlight from Sun + cool indigo ambient fill
@@ -1051,16 +1342,28 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
     tiltGroup.add(new Mesh(rodGeo, rodMat));
 
     const northCapGeo = trackGeometry(new SphereGeometry(0.11, 16, 12));
-    const northCapMat = trackMaterial(new MeshBasicMaterial({ color: 0xfde68a }));
+    const northCapMat = trackMaterial(new MeshBasicMaterial({ color: NORTH_POLE_COLOR }));
     const northCap = new Mesh(northCapGeo, northCapMat);
+    northCap.name = 'north-pole-cap';
     northCap.position.set(0, 2.28, 0);
     tiltGroup.add(northCap);
 
     const southCapGeo = trackGeometry(new SphereGeometry(0.085, 16, 12));
-    const southCapMat = trackMaterial(new MeshBasicMaterial({ color: 0x93c5fd }));
+    const southCapMat = trackMaterial(new MeshBasicMaterial({ color: SOUTH_POLE_COLOR }));
     const southCap = new Mesh(southCapGeo, southCapMat);
+    southCap.name = 'south-pole-cap';
     southCap.position.set(0, -2.26, 0);
     tiltGroup.add(southCap);
+
+    if (labelsEl) {
+      northPoleLabelEl = createOverlayLabel('stage-3d-label stage-3d-label--pole', 'N');
+      northPoleLabelEl.setAttribute('data-pole-label', 'N');
+      labelsEl.appendChild(northPoleLabelEl);
+
+      southPoleLabelEl = createOverlayLabel('stage-3d-label stage-3d-label--pole', 'S');
+      southPoleLabelEl.setAttribute('data-pole-label', 'S');
+      labelsEl.appendChild(southPoleLabelEl);
+    }
 
     // Spinning Earth group
     spinGroup = new Group();
@@ -1151,6 +1454,12 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
       canvas.setAttribute('aria-hidden', 'true');
       canvas.addEventListener('webglcontextlost', handleContextLost, false);
       container.appendChild(canvas);
+
+      labelsEl = document.createElement('div');
+      labelsEl.className = 'stage-3d-labels';
+      labelsEl.setAttribute('data-3d-labels', '');
+      labelsEl.setAttribute('aria-hidden', 'true');
+      container.appendChild(labelsEl);
 
       camera = new PerspectiveCamera(50, width / height, 0.1, 160);
       controls = new OrbitControls(camera, canvas);
@@ -1284,6 +1593,7 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
       hasReceivedState = true;
       syncOrbitPropsVisibility();
       updateCityHighlightRings(nowMs);
+      updateProjectedLabels();
     },
 
     focusCity(cityId: CityId): void {
@@ -1298,6 +1608,7 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
       if (currentCameraMode === 'earth') {
         isUserDragging = false;
         dampingUntilMs = 0;
+        viewResetTransition = null;
         const targetAz = getCityFocusCameraAzimuthOffset(city.lon, currentUtcHours);
         if (reducedMotion) {
           azimuthTransition = null;
@@ -1314,6 +1625,37 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
         }
       }
       updateCityHighlightRings(performance.now());
+      updateProjectedLabels();
+    },
+
+    resetView(): void {
+      if (disposed || contextLost) {
+        return;
+      }
+      selectedCity = null;
+      azimuthTransition = null;
+      isUserDragging = false;
+      dampingUntilMs = 0;
+      if (currentCameraMode === 'earth' && cameraTransition === null && !reducedMotion) {
+        viewResetTransition = {
+          fromAzRad: userAzimuthOffsetRad,
+          fromElevRad: userElevationRad,
+          fromDist: userDistance,
+          startMs: performance.now(),
+          durationMs: RESET_VIEW_MS,
+        };
+      } else {
+        viewResetTransition = null;
+        userAzimuthOffsetRad = 0;
+        userElevationRad = EARTH_DEFAULT_ELEVATION_RAD;
+        userDistance = EARTH_DEFAULT_DISTANCE;
+        if (currentCameraMode === 'earth' && cameraTransition === null) {
+          applySunRelativeCamera();
+        }
+        syncSunLeftAligned();
+      }
+      updateCityHighlightRings(performance.now());
+      updateProjectedLabels();
     },
 
     dispose(): void {
@@ -1357,6 +1699,14 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
       }
 
       clearDynamicPins();
+
+      if (labelsEl) {
+        labelsEl.remove();
+        labelsEl = null;
+      }
+      northPoleLabelEl = null;
+      southPoleLabelEl = null;
+      orbitLabelEntries.length = 0;
 
       satelliteEarthMat?.dispose();
       satelliteEarthMat = null;
@@ -1411,7 +1761,7 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
       satelliteLoadInFlight = false;
       satelliteLoadFailed = false;
       currentEclipticLonDeg = 270;
-      currentUtcHours = 2;
+      currentUtcHours = DEFAULT_UTC_HOURS;
       prevEclipticLonRad = 270 * DEG_TO_RAD;
       prevEarthPos.set(0, 0, 0);
       earthPosVec.set(0, 0, 0);
@@ -1425,6 +1775,7 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
       userElevationRad = EARTH_DEFAULT_ELEVATION_RAD;
       userAzimuthOffsetRad = 0;
       lastSunLeftAligned = null;
+      lastViewOffDefault = null;
       isUserDragging = false;
       isApplyingCamera = false;
       dampingUntilMs = 0;
@@ -1432,6 +1783,7 @@ export function createWebgl3dRenderer(opts?: Webgl3dRendererOptions): EarthRende
       tiltTransition = null;
       spinTransition = null;
       azimuthTransition = null;
+      viewResetTransition = null;
       cameraTransition = null;
     },
   };

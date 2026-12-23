@@ -50,6 +50,8 @@ export interface CitySnapshot {
   daylightHours: number;
   daylightFormatted: string;
   noonAngleDeg: number;
+  signedNoonAngleDeg: number;
+  noonAngleFormatted: string;
   seasonLabel: string;
   localTimeFormatted: string;
   timeZoneShort: string;

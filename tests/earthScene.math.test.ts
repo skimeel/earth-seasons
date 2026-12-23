@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getCityById } from '../src/data/worldCities';
-import { computeAstronomy } from '../src/engine/astronomy';
+import { computeAstronomy, getEclipticLongitudeDeg } from '../src/engine/astronomy';
 import type { AppState, CityConfig } from '../src/types';
 import {
   EARTH_RADIUS,
@@ -383,10 +383,10 @@ describe('EarthScene transition cancellation and dispose/remount', () => {
     nowMs = 1300;
     rafHolder.cb?.(nowMs);
     expect(earthGroup1.scale.x).toBeGreaterThan(1);
-    expect(earthGroup1.scale.x).toBeLessThan(1.55);
+    expect(earthGroup1.scale.x).toBeLessThan(1.25);
 
     controls1.emit('start');
-    expect(earthGroup1.scale.x).toBeCloseTo(1.55, 6);
+    expect(earthGroup1.scale.x).toBeCloseTo(1.25, 6);
     expect(controls1.target.x).toBe(0);
     expect(controls1.target.y).toBe(0);
     expect(controls1.target.z).toBe(0);
@@ -398,7 +398,7 @@ describe('EarthScene transition cancellation and dispose/remount', () => {
     nowMs = 1600;
     rafHolder.cb?.(nowMs);
     expect(earthGroup1.scale.x).toBeGreaterThan(1);
-    expect(earthGroup1.scale.x).toBeLessThan(1.55);
+    expect(earthGroup1.scale.x).toBeLessThan(1.25);
 
     controls1.emit('start');
     expect(earthGroup1.scale.x).toBeCloseTo(1, 6);
@@ -998,5 +998,231 @@ describe('EarthScene V2 UTC spin, dynamic pins, lazy satellite shader, and night
       vi.unstubAllGlobals();
       vi.doUnmock('three');
     }
+  });
+
+  it('uses neutral silver pole caps, enlarges Sun past Orbit-scaled Earth, and adds perihelion/aphelion markers', async () => {
+    const env = await setupMockedEarthScene();
+    const renderer = env.createWebgl3dRenderer();
+    renderer.mount(env.container);
+    const astro = computeAstronomy(354.44, 23.5, 2);
+    renderer.update(makeState({ cameraMode: 'orbit', reducedMotion: true }), astro);
+    env.advanceTo(1000);
+
+    const { scene, earthOrbitGroup } = env.getHandles();
+    const northCap = scene.getObjectByName('north-pole-cap') as InstanceType<typeof env.actualThree.Mesh>;
+    const southCap = scene.getObjectByName('south-pole-cap') as InstanceType<typeof env.actualThree.Mesh>;
+    expect(northCap).toBeDefined();
+    expect(southCap).toBeDefined();
+    const northHex = (northCap.material as InstanceType<typeof env.actualThree.MeshBasicMaterial>).color.getHex();
+    const southHex = (southCap.material as InstanceType<typeof env.actualThree.MeshBasicMaterial>).color.getHex();
+    expect(northHex).toBe(0xe2e8f0);
+    expect(southHex).toBe(0xcbd5e1);
+    const pinColors = [0xfbbf24, 0x38bdf8, 0xfb923c, 0xa78bfa];
+    expect(pinColors).not.toContain(northHex);
+    expect(pinColors).not.toContain(southHex);
+
+    const sunCore = scene.getObjectByName('sun-core') as InstanceType<typeof env.actualThree.Mesh>;
+    expect(sunCore).toBeDefined();
+    const sunRadius = (sunCore.geometry as InstanceType<typeof env.actualThree.SphereGeometry>).parameters.radius;
+    expect(earthOrbitGroup.scale.x).toBeCloseTo(1.25, 6);
+    expect(sunRadius).toBeCloseTo(2.6, 5);
+    expect(sunRadius).toBeGreaterThan(EARTH_RADIUS * earthOrbitGroup.scale.x);
+
+    const perihelion = scene.getObjectByName('perihelion-marker');
+    const aphelion = scene.getObjectByName('aphelion-marker');
+    expect(perihelion).toBeDefined();
+    expect(aphelion).toBeDefined();
+    const expectedPeri = getEarthOrbitPosition(getEclipticLongitudeDeg(2), ORBIT_RADIUS);
+    const expectedAph = getEarthOrbitPosition(getEclipticLongitudeDeg(184), ORBIT_RADIUS);
+    expect(perihelion!.position.x).toBeCloseTo(expectedPeri.x, 3);
+    expect(perihelion!.position.z).toBeCloseTo(expectedPeri.z, 3);
+    expect(aphelion!.position.x).toBeCloseTo(expectedAph.x, 3);
+    expect(aphelion!.position.z).toBeCloseTo(expectedAph.z, 3);
+
+    renderer.dispose();
+  });
+
+  it('projects [data-3d-labels] for earth city/pole labels with back-hemisphere culling and orbit labels', async () => {
+    const env = await setupMockedEarthScene();
+    const renderer = env.createWebgl3dRenderer();
+    renderer.mount(env.container);
+
+    // At 18:00 UTC on Dec solstice, London (~0° lon) faces the default camera (front hemisphere),
+    // while Melbourne (~145° E) sits on the back hemisphere.
+    const earthState = makeState({ dayOfYear: 354.44, utcHours: 18, cameraMode: 'earth', reducedMotion: true });
+    const earthAstro = computeAstronomy(earthState.dayOfYear, earthState.tiltDeg, 18);
+    renderer.update(earthState, earthAstro);
+    env.advanceTo(1000);
+
+    const labelsRoot = env.container.querySelector<HTMLElement>('[data-3d-labels]');
+    expect(labelsRoot).not.toBeNull();
+    expect(labelsRoot?.getAttribute('aria-hidden')).toBe('true');
+
+    const londonLabel = labelsRoot!.querySelector<HTMLElement>('[data-city-label="london"]')!;
+    const melbourneLabel = labelsRoot!.querySelector<HTMLElement>('[data-city-label="melbourne"]')!;
+    const northLabel = labelsRoot!.querySelector<HTMLElement>('[data-pole-label="N"]')!;
+    const southLabel = labelsRoot!.querySelector<HTMLElement>('[data-pole-label="S"]')!;
+
+    expect(londonLabel.textContent).toBe('London');
+    expect(londonLabel.style.opacity).toBe('1');
+    expect(londonLabel.style.transform).toContain('translate3d(');
+    expect(londonLabel.style.left).toBe('');
+    expect(londonLabel.style.top).toBe('');
+    expect(melbourneLabel.style.opacity).toBe('0');
+    expect(northLabel.style.opacity).toBe('1');
+    expect(southLabel.style.opacity).toBe('1');
+
+    // At Dec 21, 05:30 UTC, Jakarta sits on the sunlit left limb while Melbourne is sunlit front
+    // and London sits behind Earth. Both Melbourne and Jakarta labels must stay visible.
+    const defaultState = makeState({ dayOfYear: 354.44, utcHours: 5.5, cameraMode: 'earth', reducedMotion: true });
+    const defaultAstro = computeAstronomy(defaultState.dayOfYear, defaultState.tiltDeg, 5.5);
+    renderer.update(defaultState, defaultAstro);
+    env.advanceTo(1050);
+
+    const jakartaLabel = labelsRoot!.querySelector<HTMLElement>('[data-city-label="jakarta"]')!;
+    expect(melbourneLabel.style.opacity).toBe('1');
+    expect(jakartaLabel.style.opacity).toBe('1');
+    expect(londonLabel.style.opacity).toBe('0');
+
+    // Orbit mode hides city/pole labels and shows Mar/Jun/Sep/Dec + perihelion/aphelion labels
+    renderer.update(makeState({ dayOfYear: 354.44, utcHours: 18, cameraMode: 'orbit', reducedMotion: true }), earthAstro);
+    env.advanceTo(1100);
+
+    expect(londonLabel.style.opacity).toBe('0');
+    expect(northLabel.style.opacity).toBe('0');
+    expect(southLabel.style.opacity).toBe('0');
+
+    for (const [key, text] of [
+      ['mar', 'Mar'],
+      ['jun', 'Jun'],
+      ['sep', 'Sep'],
+      ['dec', 'Dec'],
+      ['perihelion', 'Jan 3 closest'],
+      ['aphelion', 'Jul 4 farthest'],
+    ] as const) {
+      const el = labelsRoot!.querySelector<HTMLElement>(`[data-orbit-label="${key}"]`);
+      expect(el).not.toBeNull();
+      expect(el!.textContent).toBe(text);
+      expect(el!.style.opacity).toBe('1');
+      expect(el!.style.transform).toContain('translate3d(');
+    }
+
+    renderer.dispose();
+    expect(env.container.querySelector('[data-3d-labels]')).toBeNull();
+  });
+
+  it('resets view via resetView() smoothly over 450ms and instantly under reducedMotion', async () => {
+    const env = await setupMockedEarthScene();
+    const onSunLeftAlignedChange = vi.fn();
+    const onViewOffDefaultChange = vi.fn();
+    const renderer = env.createWebgl3dRenderer({
+      onSunLeftAlignedChange,
+      onViewOffDefaultChange,
+    });
+    renderer.mount(env.container);
+
+    const state = makeState({ dayOfYear: 354.44, utcHours: 2, cameraMode: 'earth', reducedMotion: false });
+    const astro = computeAstronomy(state.dayOfYear, state.tiltDeg, 2);
+    renderer.update(state, astro);
+    env.advanceTo(1000);
+
+    const { camera, earthOrbitGroup } = env.getHandles();
+    const defaultPos = camera.position.clone();
+    expect(onViewOffDefaultChange).toHaveBeenLastCalledWith(false);
+    expect(onSunLeftAlignedChange).toHaveBeenLastCalledWith(true);
+
+    // Focus London (night side at 02:00 UTC) so view moves well off default
+    renderer.focusCity('london');
+    env.advanceTo(1450);
+    expect(onViewOffDefaultChange).toHaveBeenLastCalledWith(true);
+    expect(onSunLeftAlignedChange).toHaveBeenLastCalledWith(false);
+    const offDefaultDistToHome = camera.position.distanceTo(defaultPos);
+    expect(offDefaultDistToHome).toBeGreaterThan(2);
+
+    // Smooth reset back to default Sun-left framing over 450ms
+    renderer.resetView?.();
+    env.advanceTo(1675);
+    expect(camera.position.distanceTo(defaultPos)).toBeLessThan(offDefaultDistToHome);
+    expect(camera.position.distanceTo(defaultPos)).toBeGreaterThan(0.1);
+
+    env.advanceTo(1900);
+    expect(camera.position.x).toBeCloseTo(defaultPos.x, 4);
+    expect(camera.position.y).toBeCloseTo(defaultPos.y, 4);
+    expect(camera.position.z).toBeCloseTo(defaultPos.z, 4);
+    expect(onViewOffDefaultChange).toHaveBeenLastCalledWith(false);
+    expect(onSunLeftAlignedChange).toHaveBeenLastCalledWith(true);
+
+    // Reduced motion snaps immediately
+    renderer.update(makeState({ dayOfYear: 354.44, utcHours: 2, cameraMode: 'earth', reducedMotion: true }), astro);
+    renderer.focusCity('london');
+    expect(onViewOffDefaultChange).toHaveBeenLastCalledWith(true);
+    renderer.resetView?.();
+    expect(camera.position.x).toBeCloseTo(defaultPos.x, 4);
+    expect(camera.position.y).toBeCloseTo(defaultPos.y, 4);
+    expect(camera.position.z).toBeCloseTo(defaultPos.z, 4);
+    expect(camera.position.distanceTo(earthOrbitGroup.position)).toBeCloseTo(6.6, 4);
+    expect(onViewOffDefaultChange).toHaveBeenLastCalledWith(false);
+    expect(onSunLeftAlignedChange).toHaveBeenLastCalledWith(true);
+
+    renderer.dispose();
+  });
+
+  it('resets user offsets cleanly when resetView() is called mid orbit-to-earth transition or in orbit mode', async () => {
+    const env = await setupMockedEarthScene();
+    const onSunLeftAlignedChange = vi.fn();
+    const onViewOffDefaultChange = vi.fn();
+    const renderer = env.createWebgl3dRenderer({
+      onSunLeftAlignedChange,
+      onViewOffDefaultChange,
+    });
+    renderer.mount(env.container);
+
+    const earthState = makeState({ dayOfYear: 354.44, utcHours: 2, cameraMode: 'earth', reducedMotion: false });
+    const orbitState = makeState({ dayOfYear: 354.44, utcHours: 2, cameraMode: 'orbit', reducedMotion: false });
+    const astro = computeAstronomy(earthState.dayOfYear, earthState.tiltDeg, 2);
+    renderer.update(earthState, astro);
+    env.advanceTo(1000);
+
+    const { camera } = env.getHandles();
+    const defaultPos = camera.position.clone();
+
+    // 1. Move off-default in earth mode, transition to orbit, start orbit -> earth, then resetView() mid-transition.
+    renderer.focusCity('london');
+    env.advanceTo(1450);
+    expect(onViewOffDefaultChange).toHaveBeenLastCalledWith(true);
+
+    renderer.update(orbitState, astro);
+    env.advanceTo(2050); // orbit transition completes
+
+    renderer.update(earthState, astro);
+    env.advanceTo(2350); // halfway through 600ms orbit -> earth transition
+    renderer.resetView?.();
+
+    env.advanceTo(2650); // orbit -> earth transition completes on default Sun-left framing
+    expect(camera.position.x).toBeCloseTo(defaultPos.x, 4);
+    expect(camera.position.y).toBeCloseTo(defaultPos.y, 4);
+    expect(camera.position.z).toBeCloseTo(defaultPos.z, 4);
+    expect(onViewOffDefaultChange).toHaveBeenLastCalledWith(false);
+    expect(onSunLeftAlignedChange).toHaveBeenLastCalledWith(true);
+
+    // 2. Move off-default in earth mode, switch to orbit, call resetView() in orbit mode, then return to earth.
+    renderer.focusCity('london');
+    env.advanceTo(3100);
+    expect(onViewOffDefaultChange).toHaveBeenLastCalledWith(true);
+
+    renderer.update(orbitState, astro);
+    env.advanceTo(3700);
+    renderer.resetView?.();
+    expect(onViewOffDefaultChange).toHaveBeenLastCalledWith(false);
+
+    renderer.update(earthState, astro);
+    env.advanceTo(4300);
+    expect(camera.position.x).toBeCloseTo(defaultPos.x, 4);
+    expect(camera.position.y).toBeCloseTo(defaultPos.y, 4);
+    expect(camera.position.z).toBeCloseTo(defaultPos.z, 4);
+    expect(onViewOffDefaultChange).toHaveBeenLastCalledWith(false);
+    expect(onSunLeftAlignedChange).toHaveBeenLastCalledWith(true);
+
+    renderer.dispose();
   });
 });

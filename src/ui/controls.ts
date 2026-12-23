@@ -164,6 +164,14 @@ export function mountControls(containers: ControlsContainers, store: AppStore): 
   const hudRoot = document.createElement('div');
   hudRoot.className = 'stage-hud';
 
+  const thesisEl = document.createElement('p');
+  thesisEl.className = 'stage-hud__thesis';
+  thesisEl.setAttribute('data-stage-thesis', '');
+  thesisEl.textContent = "Seasons come from Earth's axial tilt rather than distance to the Sun.";
+
+  const dynamicRow = document.createElement('div');
+  dynamicRow.className = 'stage-hud__dynamic';
+
   const leanEl = document.createElement('p');
   leanEl.className = 'stage-hud__lean';
   leanEl.setAttribute('data-hemisphere-lean', '');
@@ -172,7 +180,8 @@ export function mountControls(containers: ControlsContainers, store: AppStore): 
   takeawayEl.className = 'stage-hud__takeaway';
   takeawayEl.setAttribute('data-takeaway', '');
 
-  hudRoot.append(leanEl, takeawayEl);
+  dynamicRow.append(leanEl, takeawayEl);
+  hudRoot.append(thesisEl, dynamicRow);
   stageHud.replaceChildren(hudRoot);
 
   // Climate legend

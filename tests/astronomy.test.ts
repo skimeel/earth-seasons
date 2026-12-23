@@ -12,7 +12,9 @@ import {
   getEclipticLongitudeDeg,
   getLiveSolarElevationDeg,
   getNoonSunAngleDeg,
+  getSignedNoonSunAngleDeg,
   getSolarDeclinationDeg,
+  formatNoonSunAngle,
   normalizeUtcHours,
   SNAP_MARKERS,
 } from '../src/engine/astronomy';
@@ -47,14 +49,16 @@ describe('astronomy engine', () => {
 
     expect(byId.jakarta.daylightFormatted).toBe('12h 22m');
     expect(byId.jakarta.noonAngleDeg).toBeCloseTo(72.7, 1);
-    expect(byId.jakarta.seasonLabel).toBe('Wet season');
+    expect(byId.jakarta.signedNoonAngleDeg).toBeCloseTo(72.7, 1);
+    expect(byId.jakarta.noonAngleFormatted).toBe('72.7°');
+    expect(byId.jakarta.seasonLabel).toBe('High-sun (wet)');
   });
 
   it('keeps Jakarta daylight nearly flat across the year (~44 min swing at 23.5 deg)', () => {
     const jun = computeAstronomy(171.08, 23.5).cities.find((c) => c.city.id === 'jakarta')!;
     const dec = computeAstronomy(354.44, 23.5).cities.find((c) => c.city.id === 'jakarta')!;
     expect(jun.daylightFormatted).toBe('11h 38m');
-    expect(jun.seasonLabel).toBe('Dry season');
+    expect(jun.seasonLabel).toBe('Lower-sun (dry)');
     expect(dec.daylightFormatted).toBe('12h 22m');
     expect(Math.round(dec.daylightHours * 60) - Math.round(jun.daylightHours * 60)).toBe(44);
     expect(Math.round((dec.daylightHours - jun.daylightHours) * 60)).toBe(43);
@@ -83,10 +87,21 @@ describe('astronomy engine', () => {
     expect(londonDec.daylightHours).toBe(0);
     expect(londonDec.daylightFormatted).toBe('0h 00m');
     expect(londonDec.noonAngleDeg).toBe(0);
+    expect(londonDec.signedNoonAngleDeg).toBeCloseTo(-6.51, 1);
+    expect(londonDec.noonAngleFormatted).toBe('6.5° below horizon');
     expect(londonDec.seasonLabel).toBe('Winter (Polar night)');
     expect(melbDec.daylightFormatted).toBe('18h 47m');
+    expect(melbDec.signedNoonAngleDeg).toBeCloseTo(82.8, 1);
+    expect(melbDec.noonAngleFormatted).toBe('82.8°');
     expect(Number.isNaN(getDaylightHours(89.9, 45))).toBe(false);
     expect(getNoonSunAngleDeg(51.51, -45)).toBe(0);
+    expect(getSignedNoonSunAngleDeg(51.51, -45)).toBeCloseTo(-6.51, 2);
+    expect(formatNoonSunAngle(-6.51)).toBe('6.5° below horizon');
+    expect(formatNoonSunAngle(-0.06)).toBe('0.1° below horizon');
+    expect(formatNoonSunAngle(-0.05)).toBe('0.0°');
+    expect(formatNoonSunAngle(-0.04)).toBe('0.0°');
+    expect(formatNoonSunAngle(0)).toBe('0.0°');
+    expect(formatNoonSunAngle(82.81)).toBe('82.8°');
     expect(formatDaylight(24)).toBe('24h 00m');
   });
 
@@ -155,12 +170,13 @@ describe('astronomy engine', () => {
   });
 
   it('normalizes and formats UTC hours cleanly across wrap boundaries (Review Focus #1)', () => {
-    expect(DEFAULT_UTC_HOURS).toBe(2.0);
+    expect(DEFAULT_UTC_HOURS).toBe(5.5);
     expect(normalizeUtcHours(-0.25)).toBeCloseTo(23.75, 8);
     expect(normalizeUtcHours(24.5)).toBeCloseTo(0.5, 8);
     expect(normalizeUtcHours(24)).toBe(0);
     expect(normalizeUtcHours(0)).toBe(0);
     expect(normalizeUtcHours(Number.NaN)).toBe(0);
+    expect(formatUtcHours(5.5)).toBe('05:30 UTC');
     expect(formatUtcHours(2.0)).toBe('02:00 UTC');
     expect(formatUtcHours(23.75)).toBe('23:45 UTC');
     expect(formatUtcHours(23.999)).toBe('00:00 UTC');
@@ -219,17 +235,36 @@ describe('astronomy engine', () => {
     expect(jun.utcHours).toBe(2);
     expect(jun.utcFormatted).toBe('02:00 UTC');
 
-    expect(jun.cities.find((c) => c.city.id === 'bangkok')?.seasonLabel).toBe('Wet season');
-    expect(dec.cities.find((c) => c.city.id === 'bangkok')?.seasonLabel).toBe('Dry season');
+    expect(jun.cities.find((c) => c.city.id === 'bangkok')?.seasonLabel).toBe('High-sun (wet)');
+    expect(dec.cities.find((c) => c.city.id === 'bangkok')?.seasonLabel).toBe('Lower-sun (dry)');
 
-    expect(jun.cities.find((c) => c.city.id === 'jakarta')?.seasonLabel).toBe('Dry season');
-    expect(dec.cities.find((c) => c.city.id === 'jakarta')?.seasonLabel).toBe('Wet season');
+    expect(jun.cities.find((c) => c.city.id === 'jakarta')?.seasonLabel).toBe('Lower-sun (dry)');
+    expect(dec.cities.find((c) => c.city.id === 'jakarta')?.seasonLabel).toBe('High-sun (wet)');
 
-    expect(jun.cities.find((c) => c.city.id === 'singapore')?.seasonLabel).toBe('Equatorial');
-    expect(dec.cities.find((c) => c.city.id === 'singapore')?.seasonLabel).toBe('Equatorial');
+    expect(jun.cities.find((c) => c.city.id === 'singapore')?.seasonLabel).toBe('Equatorial (steady)');
+    expect(dec.cities.find((c) => c.city.id === 'singapore')?.seasonLabel).toBe('Equatorial (steady)');
+
+    const apr = computeAstronomy(105, 23.5, 5.5, customCities);
+    expect(apr.utcHours).toBe(5.5);
+    expect(apr.utcFormatted).toBe('05:30 UTC');
+    expect(apr.cities.find((c) => c.city.id === 'bangkok')?.seasonLabel).toBe('Transition');
+    expect(apr.cities.find((c) => c.city.id === 'jakarta')?.seasonLabel).toBe('Transition');
 
     // Stage takeaway should not name Melbourne or London when they are not in the pinned subset
     expect(dec.takeaway).not.toContain('Melbourne');
     expect(dec.takeaway).not.toContain('London');
+  });
+
+  it('places Melbourne (16:30 AEDT) and Jakarta (12:30) in daylight at default 05:30 UTC on Dec 21', () => {
+    const snap = computeAstronomy(354.44, 23.5);
+    expect(snap.utcHours).toBe(5.5);
+    expect(snap.utcFormatted).toBe('05:30 UTC');
+    const byId = Object.fromEntries(snap.cities.map((c) => [c.city.id, c]));
+    expect(byId.melbourne.localTimeFormatted).toBe('16:30');
+    expect(byId.melbourne.daylightPhase).toBe('day');
+    expect(byId.jakarta.localTimeFormatted).toBe('12:30');
+    expect(byId.jakarta.daylightPhase).toBe('day');
+    expect(byId.london.localTimeFormatted).toBe('05:30');
+    expect(byId.london.daylightPhase).toBe('night');
   });
 });

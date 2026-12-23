@@ -7,7 +7,7 @@ function makeShellRoot(): HTMLElement {
   root.innerHTML = `
     <header><div id="top-controls"></div><button id="why-trigger" type="button">Why I built this</button></header>
     <main>
-      <section id="stage"><div id="stage-2d"></div><div id="stage-3d"></div><svg id="stage-3d-rays"></svg><div id="stage-hud"></div><div id="band-legend"></div></section>
+      <section id="stage"><div id="stage-2d"></div><div id="stage-3d"></div><div id="stage-3d-rays"></div><div id="stage-hud"></div><div id="band-legend"></div></section>
       <aside><div id="minimap-slot"></div><div id="city-search-slot"></div><div id="city-panel"></div></aside>
     </main>
     <footer><div id="scrubber-slot"></div><div id="time-control-slot"></div></footer>
@@ -510,6 +510,202 @@ describe('progressive 2D-to-3D boot controller', () => {
     } finally {
       app.dispose();
       fetchSpy.mockRestore();
+    }
+  });
+
+  it('wires #reset-view-btn, #orbit-badges, and active city card toggle-to-reset', async () => {
+    let onOffDefault: ((offDefault: boolean) => void) | undefined;
+    const resetViewSpy = vi.fn();
+    const mock3d: EarthRenderer = {
+      mount: vi.fn(),
+      update: vi.fn(),
+      focusCity: vi.fn(),
+      resetView: resetViewSpy,
+      dispose: vi.fn(),
+    };
+    const load3dRenderer = vi.fn(
+      async () =>
+        (opts: {
+          onContextLost?: () => void;
+          onSunLeftAlignedChange?: (aligned: boolean) => void;
+          onViewOffDefaultChange?: (offDefault: boolean) => void;
+        }) => {
+          onOffDefault = opts.onViewOffDefaultChange;
+          return mock3d;
+        },
+    );
+
+    const root = document.createElement('div');
+    root.innerHTML = `
+      <header><div id="top-controls"></div><button id="why-trigger" type="button">Why I built this</button></header>
+      <main>
+        <section id="stage">
+          <div id="stage-2d"></div>
+          <div id="stage-3d"></div>
+          <div id="stage-3d-rays"></div>
+          <button id="reset-view-btn" type="button" hidden>Reset view</button>
+          <div id="orbit-badges" hidden>
+            <span id="orbit-scale-badge">Not to scale</span>
+            <span id="orbit-distance-note">Closest to Sun: Jan 3 (perihelion); farthest: Jul 4 (aphelion)</span>
+          </div>
+          <div id="stage-hud"></div>
+          <div id="band-legend"></div>
+        </section>
+        <aside><div id="minimap-slot"></div><div id="city-search-slot"></div><div id="city-panel"></div></aside>
+      </main>
+      <footer><div id="scrubber-slot"></div><div id="time-control-slot"></div></footer>
+      <div id="why-drawer-slot"></div>
+      <div id="live-region" aria-live="polite"></div>
+    `;
+
+    const app = bootApp(root, {
+      load3dRenderer,
+      capabilities: { webglAvailable: true, reducedMotion: false, initialRenderMode: '3d' },
+    });
+
+    const resetBtn = root.querySelector<HTMLButtonElement>('#reset-view-btn')!;
+    const orbitBadges = root.querySelector<HTMLElement>('#orbit-badges')!;
+    expect(resetBtn.hidden).toBe(true);
+    expect(orbitBadges.hidden).toBe(true);
+
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Off-default 3D camera shows Reset view button
+    onOffDefault?.(true);
+    expect(resetBtn.hidden).toBe(false);
+    expect(orbitBadges.hidden).toBe(true);
+
+    // Clicking Reset view clears selectedCity and calls renderer3d.resetView()
+    const melbCard = root.querySelector<HTMLButtonElement>('[data-city-card="melbourne"]')!;
+    melbCard.click();
+    expect(app.store.getState().selectedCity).toBe('melbourne');
+    expect(mock3d.focusCity).toHaveBeenCalledWith('melbourne');
+
+    resetBtn.click();
+    expect(app.store.getState().selectedCity).toBeNull();
+    expect(resetViewSpy).toHaveBeenCalledTimes(1);
+
+    // Clicking an already-selected city card toggles selectedCity to null and calls resetView()
+    melbCard.click();
+    expect(app.store.getState().selectedCity).toBe('melbourne');
+    melbCard.click();
+    expect(app.store.getState().selectedCity).toBeNull();
+    expect(resetViewSpy).toHaveBeenCalledTimes(2);
+
+    // Orbit mode hides Reset view and shows Orbit badges
+    app.store.setCameraMode('orbit');
+    expect(resetBtn.hidden).toBe(true);
+    expect(orbitBadges.hidden).toBe(false);
+    expect(root.querySelector('#orbit-scale-badge')?.textContent).toBe('Not to scale');
+
+    // Switching to 2D hides Orbit badges
+    app.store.setRenderMode('2d');
+    expect(orbitBadges.hidden).toBe(true);
+
+    app.dispose();
+  });
+
+  it('moves focus off #reset-view-btn cleanly on activation or hide and shows Reset view in 2D when cameraMode is orbit', async () => {
+    let onOffDefault: ((offDefault: boolean) => void) | undefined;
+    const resetViewSpy = vi.fn();
+    const mock3d: EarthRenderer = {
+      mount: vi.fn(),
+      update: vi.fn(),
+      focusCity: vi.fn(),
+      resetView: resetViewSpy,
+      dispose: vi.fn(),
+    };
+    const load3dRenderer = vi.fn(
+      async () =>
+        (opts: {
+          onContextLost?: () => void;
+          onSunLeftAlignedChange?: (aligned: boolean) => void;
+          onViewOffDefaultChange?: (offDefault: boolean) => void;
+        }) => {
+          onOffDefault = opts.onViewOffDefaultChange;
+          return mock3d;
+        },
+    );
+
+    const root = document.createElement('div');
+    root.innerHTML = `
+      <header><div id="top-controls"></div><button id="why-trigger" type="button">Why I built this</button></header>
+      <main>
+        <section id="stage">
+          <div id="stage-2d"></div>
+          <div id="stage-3d"></div>
+          <div id="stage-3d-rays"></div>
+          <button id="reset-view-btn" type="button" hidden>Reset view</button>
+          <div id="orbit-badges" hidden></div>
+          <div id="stage-hud"></div>
+          <div id="band-legend"></div>
+        </section>
+        <aside><div id="minimap-slot"></div><div id="city-search-slot"></div><div id="city-panel"></div></aside>
+      </main>
+      <footer><div id="scrubber-slot"></div><div id="time-control-slot"></div></footer>
+      <div id="why-drawer-slot"></div>
+      <div id="live-region" aria-live="polite"></div>
+    `;
+    document.body.append(root);
+
+    const app = bootApp(root, {
+      load3dRenderer,
+      capabilities: { webglAvailable: true, reducedMotion: false, initialRenderMode: '3d' },
+    });
+
+    try {
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const resetBtn = root.querySelector<HTMLButtonElement>('#reset-view-btn')!;
+      const melbCard = root.querySelector<HTMLButtonElement>('[data-city-card="melbourne"]')!;
+      const londonCard = root.querySelector<HTMLButtonElement>('[data-city-card="london"]')!;
+
+      // (a1) Activating focused #reset-view-btn after selecting London returns focus to London's card button
+      londonCard.click();
+      expect(resetBtn.hidden).toBe(false);
+      resetBtn.focus();
+      expect(document.activeElement).toBe(resetBtn);
+      resetBtn.click();
+      expect(resetBtn.hidden).toBe(true);
+      expect(document.activeElement).toBe(londonCard);
+      expect(document.activeElement).not.toBe(document.body);
+
+      // (a2) Activating focused #reset-view-btn when only 3D camera offset is dirty (no city selected)
+      // moves focus to the first visible city card fallback and never drops to document.body
+      onOffDefault?.(true);
+      expect(resetBtn.hidden).toBe(false);
+      resetBtn.focus();
+      expect(document.activeElement).toBe(resetBtn);
+      resetBtn.click();
+      onOffDefault?.(false);
+      expect(resetBtn.hidden).toBe(true);
+      expect(document.activeElement).toBe(melbCard);
+      expect(document.activeElement).not.toBe(document.body);
+
+      // (a3) Hiding #reset-view-btn while focused (e.g. entering Orbit mode) moves focus cleanly off it
+      onOffDefault?.(true);
+      expect(resetBtn.hidden).toBe(false);
+      resetBtn.focus();
+      expect(document.activeElement).toBe(resetBtn);
+      app.store.setCameraMode('orbit');
+      expect(resetBtn.hidden).toBe(true);
+      expect(document.activeElement).toBe(melbCard);
+      expect(document.activeElement).not.toBe(document.body);
+
+      // (b) Switching from 3D Orbit to 2D while a city is selected keeps #reset-view-btn visible
+      londonCard.click();
+      expect(app.store.getState().cameraMode).toBe('orbit');
+      expect(app.store.getState().selectedCity).toBe('london');
+      expect(resetBtn.hidden).toBe(true);
+
+      app.store.setRenderMode('2d');
+      expect(app.store.getState().cameraMode).toBe('orbit');
+      expect(resetBtn.hidden).toBe(false);
+    } finally {
+      app.dispose();
+      root.remove();
     }
   });
 });

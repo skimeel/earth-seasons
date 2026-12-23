@@ -7,8 +7,8 @@ export type { UiComponent } from './scrubber';
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const DEG_TO_RAD = Math.PI / 180;
 const ARC_VX = 6;
-const ARC_VY = 19;
-const ARC_R = 15;
+const ARC_VY = 16;
+const ARC_R = 13;
 
 const PHASE_LABELS: Record<DaylightPhase, string> = {
   day: 'Day',
@@ -61,9 +61,9 @@ function createElevationArc(): {
   sunDot: SVGCircleElement;
 } {
   const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 28 22');
+  svg.setAttribute('viewBox', '0 0 28 24');
   svg.setAttribute('width', '26');
-  svg.setAttribute('height', '20');
+  svg.setAttribute('height', '22');
   svg.setAttribute('aria-hidden', 'true');
   svg.setAttribute('class', 'city-card__arc');
 
@@ -85,12 +85,13 @@ function createElevationArc(): {
   sunRay.setAttribute('y1', String(ARC_VY));
   sunRay.setAttribute('x2', String(ARC_VX + ARC_R));
   sunRay.setAttribute('y2', String(ARC_VY));
+  sunRay.setAttribute('opacity', '1');
 
   const sunDot = document.createElementNS(SVG_NS, 'circle');
   sunDot.setAttribute('class', 'city-card__arc-sun');
   sunDot.setAttribute('cx', String(ARC_VX + ARC_R));
   sunDot.setAttribute('cy', String(ARC_VY));
-  sunDot.setAttribute('r', '2.5');
+  sunDot.setAttribute('r', '2.4');
 
   svg.append(horizon, guide, sunRay, sunDot);
   return { svg, sunRay, sunDot };
@@ -100,6 +101,7 @@ function createCard(
   city: CityConfig,
   store: AppStore,
   onFocusCity: (id: CityId) => void,
+  onResetView: (() => void) | undefined,
   onBeforeRemove: (row: HTMLDivElement) => void,
   onRemoveFailed: () => void,
 ): CityCardRefs {
@@ -159,7 +161,12 @@ function createCard(
   barFillEl.className = 'city-card__bar-fill';
   barFillEl.setAttribute('data-city-bar-fill', '');
   barFillEl.style.transformOrigin = 'left center';
-  bar.append(barFillEl);
+
+  const barMidpointEl = document.createElement('span');
+  barMidpointEl.className = 'city-card__bar-midpoint';
+  barMidpointEl.setAttribute('data-bar-midpoint', '12h');
+  barMidpointEl.setAttribute('aria-hidden', 'true');
+  bar.append(barFillEl, barMidpointEl);
 
   const footer = document.createElement('span');
   footer.className = 'city-card__footer';
@@ -169,10 +176,14 @@ function createCard(
 
   const { svg: arcSvg, sunRay: sunRayEl, sunDot: sunDotEl } = createElevationArc();
 
+  const noonLabelEl = document.createElement('span');
+  noonLabelEl.className = 'city-card__noon-label';
+  noonLabelEl.textContent = 'Noon sun';
+
   const angleEl = document.createElement('span');
   angleEl.className = 'city-card__angle tabular-nums';
   angleEl.setAttribute('data-city-angle', '');
-  elevation.append(arcSvg, angleEl);
+  elevation.append(arcSvg, noonLabelEl, angleEl);
 
   const seasonEl = document.createElement('span');
   seasonEl.className = 'city-card__season';
@@ -189,6 +200,14 @@ function createCard(
   removeBtn.append(createCloseIcon());
 
   const focusHandler = () => {
+    if (store.getState().selectedCity === city.id) {
+      if (onResetView) {
+        onResetView();
+      } else {
+        store.selectCity(null);
+      }
+      return;
+    }
     store.selectCity(city.id);
     onFocusCity(city.id);
   };
@@ -228,6 +247,7 @@ export function mountCityPanel(
   container: HTMLElement,
   store: AppStore,
   onFocusCity: (id: CityId) => void,
+  onResetView?: () => void,
 ): UiComponent {
   const root = document.createElement('div');
   root.className = 'city-panel';
@@ -266,7 +286,14 @@ export function mountCityPanel(
         const cityId = snap.city.id;
         let refs = cards.get(cityId);
         if (!refs) {
-          refs = createCard(snap.city, store, onFocusCity, onBeforeRemove, onRemoveFailed);
+          refs = createCard(
+            snap.city,
+            store,
+            onFocusCity,
+            onResetView,
+            onBeforeRemove,
+            onRemoveFailed,
+          );
           cards.set(cityId, refs);
         }
 
@@ -298,16 +325,34 @@ export function mountCityPanel(
         const ratio = clamp(snap.daylightHours / 24, 0, 1);
         refs.barFillEl.style.transform = `scaleX(${ratio.toFixed(4)})`;
 
-        const elevRad = clamp(snap.noonAngleDeg, 0, 90) * DEG_TO_RAD;
-        const sx = ARC_VX + ARC_R * Math.cos(elevRad);
-        const sy = ARC_VY - ARC_R * Math.sin(elevRad);
-        refs.sunRayEl.setAttribute('x2', sx.toFixed(2));
-        refs.sunRayEl.setAttribute('y2', sy.toFixed(2));
-        refs.sunDotEl.setAttribute('cx', sx.toFixed(2));
-        refs.sunDotEl.setAttribute('cy', sy.toFixed(2));
+        const isBelowHorizon = snap.signedNoonAngleDeg < -0.05;
+        if (isBelowHorizon) {
+          const belowFactor = clamp(Math.abs(snap.signedNoonAngleDeg) / 45, 0, 1);
+          const sx = ARC_VX + ARC_R * Math.cos(belowFactor * 0.45);
+          const sy = ARC_VY + 3.2 + belowFactor * 1.8;
+          refs.sunRayEl.setAttribute('x2', String(ARC_VX + ARC_R));
+          refs.sunRayEl.setAttribute('y2', String(ARC_VY));
+          refs.sunRayEl.setAttribute('opacity', '0');
+          refs.sunRayEl.setAttribute('data-below-horizon', 'true');
+          refs.sunDotEl.setAttribute('cx', sx.toFixed(2));
+          refs.sunDotEl.setAttribute('cy', sy.toFixed(2));
+          refs.sunDotEl.setAttribute('data-below-horizon', 'true');
+        } else {
+          const elevRad = clamp(snap.noonAngleDeg, 0, 90) * DEG_TO_RAD;
+          const sx = ARC_VX + ARC_R * Math.cos(elevRad);
+          const sy = ARC_VY - ARC_R * Math.sin(elevRad);
+          refs.sunRayEl.setAttribute('x2', sx.toFixed(2));
+          refs.sunRayEl.setAttribute('y2', sy.toFixed(2));
+          refs.sunRayEl.setAttribute('opacity', '1');
+          refs.sunRayEl.setAttribute('data-below-horizon', 'false');
+          refs.sunDotEl.setAttribute('cx', sx.toFixed(2));
+          refs.sunDotEl.setAttribute('cy', sy.toFixed(2));
+          refs.sunDotEl.setAttribute('data-below-horizon', 'false');
+        }
 
-        const angleText = `${snap.noonAngleDeg.toFixed(1)}°`;
+        const angleText = snap.noonAngleFormatted;
         refs.angleEl.textContent = angleText;
+        refs.angleEl.setAttribute('data-below-horizon', String(isBelowHorizon));
         refs.seasonEl.textContent = snap.seasonLabel;
         refs.mainBtn.setAttribute(
           'aria-label',

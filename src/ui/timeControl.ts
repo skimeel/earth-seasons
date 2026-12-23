@@ -52,11 +52,11 @@ export function mountTimeControl(container: HTMLElement, store: AppStore): UiCom
   thumb.className = 'time-control__thumb';
   thumb.setAttribute('role', 'slider');
   thumb.setAttribute('tabindex', '0');
-  thumb.setAttribute('aria-label', 'UTC time of day');
+  thumb.setAttribute('aria-label', 'UTC time of day (00:00 to 23:45)');
   thumb.setAttribute('aria-valuemin', '0');
   thumb.setAttribute('aria-valuemax', String(MAX_UTC_MINUTES));
-  thumb.setAttribute('aria-valuenow', '120');
-  thumb.setAttribute('aria-valuetext', '02:00 UTC');
+  thumb.setAttribute('aria-valuenow', '330');
+  thumb.setAttribute('aria-valuetext', '05:30 UTC');
 
   thumbPos.append(thumb);
   rail.append(progressEl, thumbPos);

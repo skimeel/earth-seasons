@@ -113,6 +113,9 @@ describe('UI controls and accessibility', () => {
     el.querySelector<HTMLButtonElement>('[data-city-card="jakarta"]')?.click();
     expect(onFocus).toHaveBeenCalledWith('jakarta');
     expect(store.getState().selectedCity).toBe('jakarta');
+    el.querySelector<HTMLButtonElement>('[data-city-card="jakarta"]')?.click();
+    expect(store.getState().selectedCity).toBeNull();
+    expect(onFocus).toHaveBeenCalledTimes(1);
     panel.dispose();
   });
 
@@ -137,7 +140,7 @@ describe('UI controls and accessibility', () => {
     controls.dispose();
   });
 
-  it('opens and closes Why I built this drawer with Esc and restores focus to trigger', () => {
+  it('opens and closes Why I built this drawer with credible PM copy, Tab trap, Esc, and focus restore', () => {
     const container = document.createElement('div');
     const trigger = document.createElement('button');
     document.body.append(trigger, container);
@@ -147,13 +150,41 @@ describe('UI controls and accessibility', () => {
     store.setWhyOpen(true);
     drawer.update(store.getState(), computeAstronomy(354.44, 23.5));
     expect(trigger.getAttribute('aria-expanded')).toBe('true');
-    expect(container.textContent).toContain('User goal');
-    expect(container.textContent).toContain('V2 scope trade-offs');
-    expect(container.textContent).toContain('Performance budget');
-    expect(container.textContent).toContain('NASA Visible Earth Blue Marble');
-    expect(container.textContent).toContain('NASA Earth Observatory Black Marble');
-    expect(container.textContent).toContain('215 KB');
-    expect(container.textContent).toContain('320 KB');
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('Hypothesis');
+    expect(text).toContain('interactive prototype');
+    expect(text).toContain('Key product decisions');
+    expect(container.querySelectorAll('.why-drawer__list > li').length).toBe(4);
+    expect(text).toContain('00:00 to 23:45 UTC');
+    expect(text).not.toContain('00:00 to 24:00');
+    expect(text).not.toContain('—');
+    expect(text).not.toContain('·');
+    expect(text).not.toContain('→');
+    expect(text).toContain('Shipped performance budget');
+    expect(text).toContain('30.3 KB');
+    expect(text).toContain('35 KB');
+    expect(text).toContain('172.0 KB');
+    expect(text).toContain('215 KB');
+    expect(text).toContain('214.6 KB');
+    expect(text).toContain('320 KB');
+    expect(text).toContain('Imagery and portfolio');
+    expect(text).toContain('NASA Visible Earth Blue Marble');
+    expect(text).toContain('NASA Earth Observatory Black Marble');
+
+    const closeBtn = container.querySelector<HTMLButtonElement>('[data-why-close]')!;
+    const portfolioLink = container.querySelector<HTMLAnchorElement>('a.why-drawer__link')!;
+    expect(portfolioLink.getAttribute('href')).toBe('https://brianwiseso.me');
+    expect(portfolioLink.getAttribute('target')).toBe('_blank');
+    expect(portfolioLink.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(portfolioLink.textContent).toBe('More work at brianwiseso.me');
+
+    // Tab trap cycles between closeBtn and portfolioLink
+    expect(document.activeElement).toBe(closeBtn);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true }));
+    expect(document.activeElement).toBe(portfolioLink);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab' }));
+    expect(document.activeElement).toBe(closeBtn);
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     drawer.update(store.getState(), computeAstronomy(354.44, 23.5));
@@ -164,6 +195,86 @@ describe('UI controls and accessibility', () => {
     drawer.dispose();
     trigger.remove();
     container.remove();
+  });
+
+  it('shows Noon sun label, 12h midpoint tick, below-horizon polar night arc, and deselect reset on city cards', () => {
+    const el = document.createElement('div');
+    const store = createStore({ dayOfYear: 354.44, tiltDeg: 45 });
+    const onFocus = vi.fn();
+    const onReset = vi.fn(() => {
+      store.selectCity(null);
+    });
+    const panel = mountCityPanel(el, store, onFocus, onReset);
+    const astro45 = computeAstronomy(354.44, 45);
+    panel.update(store.getState(), astro45);
+
+    const melbRow = el.querySelector<HTMLElement>('[data-city-card-row="melbourne"]')!;
+    const londonRow = el.querySelector<HTMLElement>('[data-city-card-row="london"]')!;
+
+    // Noon sun label and 12h midpoint tick on every card
+    expect(melbRow.querySelector('.city-card__noon-label')?.textContent).toBe('Noon sun');
+    expect(londonRow.querySelector('.city-card__noon-label')?.textContent).toBe('Noon sun');
+    expect(el.querySelectorAll('.city-card__bar [data-bar-midpoint="12h"]').length).toBe(3);
+
+    // London polar night at 45 deg Dec Solstice
+    const londonAngle = londonRow.querySelector<HTMLElement>('[data-city-angle]')!;
+    expect(londonAngle.textContent).toBe('6.5° below horizon');
+    expect(londonAngle.getAttribute('data-below-horizon')).toBe('true');
+
+    const londonHorizonY = Number(
+      londonRow.querySelector<SVGLineElement>('.city-card__arc-horizon')!.getAttribute('y1'),
+    );
+    const londonSunDot = londonRow.querySelector<SVGCircleElement>('.city-card__arc-sun')!;
+    const londonSunRay = londonRow.querySelector<SVGLineElement>('.city-card__arc-ray')!;
+    expect(Number(londonSunDot.getAttribute('cy'))).toBeGreaterThan(londonHorizonY);
+    expect(londonSunDot.getAttribute('data-below-horizon')).toBe('true');
+    expect(londonSunRay.getAttribute('opacity')).toBe('0');
+
+    // Melbourne above horizon
+    const melbAngle = melbRow.querySelector<HTMLElement>('[data-city-angle]')!;
+    const melbSnap = astro45.cities.find((c) => c.city.id === 'melbourne')!;
+    expect(melbAngle.textContent).toBe(melbSnap.noonAngleFormatted);
+    expect(melbAngle.getAttribute('data-below-horizon')).toBe('false');
+    const melbHorizonY = Number(
+      melbRow.querySelector<SVGLineElement>('.city-card__arc-horizon')!.getAttribute('y1'),
+    );
+    const melbSunDot = melbRow.querySelector<SVGCircleElement>('.city-card__arc-sun')!;
+    const melbSunRay = melbRow.querySelector<SVGLineElement>('.city-card__arc-ray')!;
+    expect(Number(melbSunDot.getAttribute('cy'))).toBeLessThanOrEqual(melbHorizonY);
+    expect(melbSunRay.getAttribute('opacity')).toBe('1');
+
+    // Clicking an already-selected city card clears selection and invokes onResetView
+    const melbBtn = melbRow.querySelector<HTMLButtonElement>('[data-city-card="melbourne"]')!;
+    melbBtn.click();
+    expect(store.getState().selectedCity).toBe('melbourne');
+    expect(onFocus).toHaveBeenCalledTimes(1);
+    expect(onFocus).toHaveBeenCalledWith('melbourne');
+    expect(onReset).not.toHaveBeenCalled();
+
+    melbBtn.click();
+    expect(store.getState().selectedCity).toBeNull();
+    expect(onReset).toHaveBeenCalledTimes(1);
+    expect(onFocus).toHaveBeenCalledTimes(1);
+
+    panel.dispose();
+  });
+
+  it('displays persistent stage thesis in stage HUD', () => {
+    const topBar = document.createElement('div');
+    const stageHud = document.createElement('div');
+    const legend = document.createElement('div');
+    const liveRegion = document.createElement('div');
+    const store = createStore();
+    const controls = mountControls({ topBar, stageHud, legend, liveRegion }, store);
+
+    controls.update(store.getState(), computeAstronomy(354.44, 23.5));
+    const thesis = stageHud.querySelector<HTMLElement>('[data-stage-thesis]')!;
+    expect(thesis).toBeTruthy();
+    expect(thesis.textContent).toBe(
+      "Seasons come from Earth's axial tilt rather than distance to the Sun.",
+    );
+    expect(thesis.textContent).not.toContain('—');
+    controls.dispose();
   });
 
   it('syncs minimap Earth|Orbit toggle with store', () => {
@@ -379,7 +490,7 @@ describe('UI controls and accessibility', () => {
     expect(store.getState().dayOfYear).toBe(10);
 
     utcSlider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
-    expect(store.getState().utcHours).toBe(2);
+    expect(store.getState().utcHours).toBe(5.5);
 
     svg.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: 130, clientY: 82, button: 0 }));
     expect(store.getState().dayOfYear).toBe(10);
@@ -445,29 +556,44 @@ describe('UI controls and accessibility', () => {
     expect(input.value).toBe('');
     expect(input.getAttribute('aria-expanded')).toBe('false');
     expect(el.textContent).toContain('4 of 4 pinned; remove one to add another');
+    const statusEl = el.querySelector<HTMLElement>('[data-city-search-status]')!;
+    expect(statusEl.hidden).toBe(false);
 
-    // Already-pinned result shows Pinned badge and is non-clickable
+    // Already-pinned result shows Pinned badge, is non-clickable, and cap banner moves inside open listbox
     input.value = 'melb';
     input.dispatchEvent(new Event('input', { bubbles: true }));
+    const openCapBanner = listbox.querySelector<HTMLElement>('[data-city-cap-banner]')!;
+    expect(openCapBanner).toBeTruthy();
+    expect(openCapBanner.getAttribute('role')).toBe('presentation');
+    expect(openCapBanner.textContent).toBe('4 of 4 pinned; remove one to add another');
+    expect(statusEl.hidden).toBe(true);
     const melbOption = el.querySelector<HTMLElement>('[data-city-option="melbourne"]')!;
     expect(melbOption.textContent).toContain('Pinned');
     expect(melbOption.getAttribute('aria-disabled')).toBe('true');
     melbOption.click();
     expect(store.getState().pinnedCityIds.length).toBe(4);
 
-    // Trying to add a 5th city shows cap message and keeps length 4
+    // Trying to add a 5th city shows cap banner inside listbox, skips banner on ArrowDown, and keeps length 4
     input.value = 'paris';
     input.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(listbox.querySelector('[data-city-cap-banner]')?.textContent).toBe(
+      '4 of 4 pinned; remove one to add another',
+    );
+    expect(statusEl.hidden).toBe(true);
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    expect(input.getAttribute('aria-activedescendant')).toBeTruthy();
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     search.update(store.getState(), computeAstronomy(354.44, 23.5, 2));
     expect(store.getState().pinnedCityIds.length).toBe(4);
     expect(store.getState().pinnedCityIds).not.toContain('paris');
-    expect(el.textContent).toContain('4 of 4 pinned; remove one to add another');
+    expect(listbox.querySelector('[data-city-cap-banner]')?.textContent).toBe(
+      '4 of 4 pinned; remove one to add another',
+    );
 
-    // Escape closes listbox
+    // Escape closes listbox and restores external status line
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     expect(input.getAttribute('aria-expanded')).toBe('false');
+    expect(statusEl.hidden).toBe(false);
 
     // Outside click closes listbox
     input.value = 'syd';
@@ -561,6 +687,21 @@ describe('UI controls and accessibility', () => {
 
     panel.dispose();
     el.remove();
+  });
+
+  it('initializes UTC slider ARIA to 05:30 UTC and 00:00 to 23:45 range', () => {
+    const el = document.createElement('div');
+    const store = createStore();
+    const tc = mountTimeControl(el, store);
+    const slider = el.querySelector<HTMLElement>('[role="slider"]')!;
+    expect(slider.getAttribute('aria-label')).toBe('UTC time of day (00:00 to 23:45)');
+    expect(slider.getAttribute('aria-valuenow')).toBe('330');
+    expect(slider.getAttribute('aria-valuetext')).toBe('05:30 UTC');
+
+    tc.update(store.getState(), computeAstronomy(354.44, 23.5));
+    expect(slider.getAttribute('aria-valuenow')).toBe('330');
+    expect(slider.getAttribute('aria-valuetext')).toBe('05:30 UTC');
+    tc.dispose();
   });
 
   it('controls UTC time of day with keyboard wraparound and Live now toggle', () => {

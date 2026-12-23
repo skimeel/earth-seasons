@@ -375,6 +375,20 @@ export function createSvg2dRenderer(): EarthRenderer {
       'aria-hidden': 'true',
     });
 
+    const sunLabel = createSvgEl('text', {
+      'data-part': 'sun-label',
+      x: 24,
+      y: 90,
+      fill: '#fde68a',
+      'fill-opacity': 0.88,
+      'font-size': 12.5,
+      'font-weight': 600,
+      'font-family': 'ui-sans-serif, system-ui, -apple-system, sans-serif',
+      'text-anchor': 'start',
+    });
+    sunLabel.textContent = 'Sun';
+    group.appendChild(sunLabel);
+
     SUN_RAY_YS.forEach((y, index) => {
       const isCenter = index === 2;
       const isInner = index === 1 || index === 3;

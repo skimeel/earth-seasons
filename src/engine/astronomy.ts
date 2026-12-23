@@ -34,7 +34,7 @@ const MONTH_NAMES = [
 ] as const;
 
 export const DEFAULT_DAY_OF_YEAR = 354.44;
-export const DEFAULT_UTC_HOURS = 2.0;
+export const DEFAULT_UTC_HOURS = 5.5;
 
 const TIME_FORMATTER_CACHE = new Map<string, Intl.DateTimeFormat | null>();
 
@@ -115,8 +115,20 @@ export function getSolarDeclinationDeg(dayOfYear: number, tiltDeg: TiltAngle): n
   return Math.asin(Math.sin(tiltRad) * Math.sin(lonRad)) * RAD_TO_DEG;
 }
 
+export function getSignedNoonSunAngleDeg(latDeg: number, declinationDeg: number): number {
+  return Math.min(90, 90 - Math.abs(latDeg - declinationDeg));
+}
+
 export function getNoonSunAngleDeg(latDeg: number, declinationDeg: number): number {
-  return Math.max(0, Math.min(90, 90 - Math.abs(latDeg - declinationDeg)));
+  return Math.max(0, getSignedNoonSunAngleDeg(latDeg, declinationDeg));
+}
+
+export function formatNoonSunAngle(signedAngleDeg: number): string {
+  if (signedAngleDeg < -0.05) {
+    return `${Math.abs(signedAngleDeg).toFixed(1)}° below horizon`;
+  }
+  const nonNegative = Math.max(0, signedAngleDeg) || 0;
+  return `${nonNegative.toFixed(1)}°`;
 }
 
 export function getLiveSolarElevationDeg(
@@ -431,19 +443,19 @@ function getSeasonLabel(
 
   const absLat = Math.abs(city.lat);
   if (absLat < 4) {
-    return 'Equatorial';
+    return 'Equatorial (steady)';
   }
 
   if (absLat <= 23.5) {
     const isNovToMar = dayOfYear >= 304 || dayOfYear < 90;
     const isMayToSep = dayOfYear >= 120 && dayOfYear < 273;
     if (city.lat < 0) {
-      if (isNovToMar) return 'Wet season';
-      if (isMayToSep) return 'Dry season';
+      if (isNovToMar) return 'High-sun (wet)';
+      if (isMayToSep) return 'Lower-sun (dry)';
       return 'Transition';
     }
-    if (isMayToSep) return 'Wet season';
-    if (isNovToMar) return 'Dry season';
+    if (isMayToSep) return 'High-sun (wet)';
+    if (isNovToMar) return 'Lower-sun (dry)';
     return 'Transition';
   }
 
@@ -579,7 +591,9 @@ export function computeAstronomy(
 
   const cities: CitySnapshot[] = citiesList.map((city) => {
     const daylightHours = getDaylightHours(city.lat, declinationDeg);
-    const noonAngleDeg = getNoonSunAngleDeg(city.lat, declinationDeg);
+    const signedNoonAngleDeg = getSignedNoonSunAngleDeg(city.lat, declinationDeg);
+    const noonAngleDeg = Math.max(0, signedNoonAngleDeg);
+    const noonAngleFormatted = formatNoonSunAngle(signedNoonAngleDeg);
     const seasonLabel = getSeasonLabel(
       city,
       normalizedDay,
@@ -605,6 +619,8 @@ export function computeAstronomy(
       daylightHours,
       daylightFormatted: formatDaylight(daylightHours),
       noonAngleDeg,
+      signedNoonAngleDeg,
+      noonAngleFormatted,
       seasonLabel,
       localTimeFormatted,
       timeZoneShort,

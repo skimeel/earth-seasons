@@ -41,6 +41,48 @@ function createSection(title: string, paragraphs: string[]): HTMLElement {
   return section;
 }
 
+function createDecisionList(
+  title: string,
+  items: readonly { label: string; detail: string }[],
+): HTMLElement {
+  const section = document.createElement('section');
+  section.className = 'why-drawer__section';
+
+  const heading = document.createElement('h3');
+  heading.className = 'why-drawer__heading';
+  heading.textContent = title;
+  section.append(heading);
+
+  const list = document.createElement('ul');
+  list.className = 'why-drawer__list';
+  for (const item of items) {
+    const li = document.createElement('li');
+    const strong = document.createElement('strong');
+    strong.textContent = `${item.label} `;
+    li.append(strong, document.createTextNode(item.detail));
+    list.append(li);
+  }
+  section.append(list);
+  return section;
+}
+
+function createAttributionSection(): HTMLElement {
+  const section = createSection('Imagery and portfolio', [
+    'Satellite day and night textures use public-domain NASA Visible Earth Blue Marble and NASA Earth Observatory Black Marble imagery.',
+  ]);
+  const linkParagraph = document.createElement('p');
+  linkParagraph.className = 'why-drawer__copy';
+  const link = document.createElement('a');
+  link.className = 'why-drawer__link';
+  link.href = 'https://brianwiseso.me';
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.textContent = 'More work at brianwiseso.me';
+  linkParagraph.append(link);
+  section.append(linkParagraph);
+  return section;
+}
+
 function getFocusableElements(root: HTMLElement): HTMLElement[] {
   const selector = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
   return Array.from(root.querySelectorAll<HTMLElement>(selector));
@@ -100,20 +142,35 @@ export function mountWhyDrawer(
   body.className = 'why-drawer__body';
 
   body.append(
-    createSection('User goal', [
-      'Correct the distance-versus-tilt misconception in under 10 seconds with hands-on "Break the tilt" experiments and live daylight comparison across up to 4 cities worldwide.',
+    createSection('Hypothesis', [
+      "Letting visitors break Earth's axial tilt (0°, 23.5°, 45°) and compare live daylight across opposite hemispheres should make the cause of seasons clear faster than a static textbook diagram. This V3 build is an interactive prototype to validate that mental model with real visitors.",
     ]),
-    createSection('V2 scope trade-offs', [
-      'Built: 3D tilted Earth with lazy WebP satellite day and night maps, Stylized vs Satellite toggle, synced orbital minimap, Jan to Dec scrubber with solstice and equinox snaps, 00:00 to 24:00 UTC time control with Live now mode, offline 300-city search catalog, zero-byte built-in Intl IANA clocks, dynamic climate bands, 0°, 23.5°, and 45° tilt toggle, and an instant 2D SVG fallback.',
-      'Cut on purpose: live geocoding APIs, cloud-cover feeds, accounts, and backend analytics.',
+    createDecisionList('Key product decisions', [
+      {
+        label: 'Instant 2D shell with lazy 3D and WebP:',
+        detail:
+          'First paint renders an interactive 2D SVG globe (~30 KB gzip), then upgrades to Three.js and NASA satellite maps only on WebGL devices without reduced motion.',
+      },
+      {
+        label: 'Offline 300-city catalog and built-in Intl clocks:',
+        detail:
+          'Avoids external geocoding APIs, latency, and rate limits while showing real seasonal DST times across up to 4 pinned cities.',
+      },
+      {
+        label: 'Geometric daylight model (no refraction):',
+        detail:
+          'Omits atmospheric refraction (~7 to 15 min) so 0° tilt and equinoxes read cleanly at 12h 00m and align with the visual terminator.',
+      },
+      {
+        label: 'Break the tilt, 4-city cap, and 00:00 to 23:45 UTC clock:',
+        detail:
+          "Lets visitors toggle 0°, 23.5°, and 45° tilt while keeping Melbourne, London, Jakarta, and one chosen city scannable at 1280x800 and 375x812.",
+      },
     ]),
-    createSection('Performance budget', [
-      '<= 35 KB gzipped instant 2D shell, <= 215 KB gzipped total JS with lazy Three.js and the offline 300-city catalog (plus zero-byte built-in Intl timezone clocks), and <= 320 KB raw lazy WebP textures skipped automatically in 2D and reduced-motion modes.',
-      'Uses a geometric daylight model that omits atmospheric refraction so 0° tilt and equinoxes align cleanly at 12h 00m. Falls back automatically to 2D on WebGL failure or reduced motion.',
+    createSection('Shipped performance budget', [
+      'Shipped sizes (gzip level 9 / raw WebP): 30.3 KB / 35 KB entry shell JS, 172.0 KB / 215 KB total JS (including lazy Three.js and 300 offline cities), and 214.6 KB / 320 KB lazy WebP textures skipped in 2D and reduced-motion modes.',
     ]),
-    createSection('Imagery attribution', [
-      'Satellite day and night textures use public-domain NASA Visible Earth Blue Marble and NASA Earth Observatory Black Marble imagery.',
-    ]),
+    createAttributionSection(),
   );
 
   panel.append(header, body);

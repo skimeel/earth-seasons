@@ -108,7 +108,7 @@ export function mountCitySearch(container: HTMLElement, store: AppStore): UiComp
   function syncStatus(pinnedCount: number): void {
     if (pinnedCount >= MAX_PINNED_CITIES) {
       statusEl.textContent = CAP_MESSAGE;
-      statusEl.hidden = false;
+      statusEl.hidden = isOpen;
     } else {
       statusEl.textContent = '';
       statusEl.hidden = true;
@@ -118,6 +118,15 @@ export function mountCitySearch(container: HTMLElement, store: AppStore): UiComp
   function renderOptions(): void {
     const pinnedSet = new Set(store.getState().pinnedCityIds);
     const fragment = document.createDocumentFragment();
+
+    if (pinnedSet.size >= MAX_PINNED_CITIES) {
+      const capBanner = document.createElement('li');
+      capBanner.className = 'city-search__cap-banner';
+      capBanner.setAttribute('data-city-cap-banner', '');
+      capBanner.setAttribute('role', 'presentation');
+      capBanner.textContent = CAP_MESSAGE;
+      fragment.append(capBanner);
+    }
 
     if (results.length === 0) {
       const empty = document.createElement('li');
@@ -183,6 +192,7 @@ export function mountCitySearch(container: HTMLElement, store: AppStore): UiComp
     listbox.hidden = true;
     input.setAttribute('aria-expanded', 'false');
     input.removeAttribute('aria-activedescendant');
+    syncStatus(store.getState().pinnedCityIds.length);
   }
 
   function openWithQuery(query: string): void {
@@ -197,6 +207,7 @@ export function mountCitySearch(container: HTMLElement, store: AppStore): UiComp
     isOpen = true;
     listbox.hidden = false;
     input.setAttribute('aria-expanded', 'true');
+    syncStatus(store.getState().pinnedCityIds.length);
     renderOptions();
   }
 

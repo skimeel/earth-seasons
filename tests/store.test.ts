@@ -14,7 +14,7 @@ describe('app store', () => {
 
     const s = createStore().getState();
     expect(s.dayOfYear).toBeCloseTo(354.44, 2);
-    expect(s.utcHours).toBe(2);
+    expect(s.utcHours).toBe(5.5);
     expect(s.liveClock).toBe(false);
     expect(s.tiltDeg).toBe(23.5);
     expect(s.showClimateBands).toBe(true);
@@ -201,7 +201,7 @@ describe('app store', () => {
       utcHours: Number.NaN,
       pinnedCityIds: ['not-a-city'],
     }).getState();
-    expect(emptyPins.utcHours).toBe(2);
+    expect(emptyPins.utcHours).toBe(5.5);
     expect(emptyPins.pinnedCityIds).toEqual(['melbourne', 'london', 'jakarta']);
   });
 
